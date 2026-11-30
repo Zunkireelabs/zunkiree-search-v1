@@ -61,11 +61,11 @@ def test_blocks_become_text_lines_without_the_button_only_chips():
 
 # --- the agent on the text channel -----------------------------------------------------------------------------------
 
-async def _run_text(agent, question, site="edu-agent-test"):
+async def _run_text(agent, question, site="edu-agent-test", channel="text"):
     events = []
     db = SimpleNamespace(commit=AsyncMock())
     async for e in agent.process_agent_stream(db=db, site_id=site, session_id="s1", question=question, customer_id=None,
-                                              customer=None, config=None, brand_name="Admizz", channel="text"):
+                                              customer=None, config=None, brand_name="Admizz", channel=channel):
         events.append(e)
     return events
 
@@ -94,6 +94,35 @@ async def test_text_channel_flags_a_visitor_who_asks_for_a_person():
     agent = make_agent([[_chunk("Sure.")], [_chunk("Sure.")]])
     done = (await _run_text(agent, "can I talk to a counsellor?"))[-1]
     assert done["needs_human"] is True and done["needs_human_reason"] == "asked_for_person"
+
+
+@pytest.mark.asyncio
+async def test_rich_channel_keeps_cards_out_of_the_answer_but_still_emits_them():
+    events = await _run_text(make_agent([[_chunk("Here you go!")]]), "I want to study abroad", channel="edgex_rich")
+    done = events[-1]
+    widget = (await run(make_agent([[_chunk("Here you go!")]]), "I want to study abroad"))[-1]["answer"]
+    assert done["answer"] == widget                                         # text only, nothing flattened in
+    assert "Which countries are you interested in?" not in done["answer"]
+    assert any(e["type"] == "ui_block" for e in events)                     # the card still arrives as an event
+    assert done["needs_human"] is False and done["needs_human_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_rich_channel_flags_out_of_knowledge_and_asked_for_person():
+    agent = make_agent([json.dumps({"found": False}), [_chunk("I don't have those details; a counselor can help.")]],
+                       chunks=PROCESS_CHUNKS)
+    done = (await _run_text(agent, "What is the application process?", channel="edgex_rich"))[-1]
+    assert done["needs_human"] is True and done["needs_human_reason"] == "out_of_knowledge"
+    agent = make_agent([[_chunk("Sure.")], [_chunk("Sure.")]])
+    done = (await _run_text(agent, "can I talk to a counsellor?", channel="edgex_rich"))[-1]
+    assert done["needs_human"] is True and done["needs_human_reason"] == "asked_for_person"
+
+
+def test_query_accepts_the_rich_channel_and_still_rejects_unknown_ones():
+    assert QueryRequest(site_id=SITE, question="hi", session_id="s", channel="edgex_rich").channel == "edgex_rich"
+    assert QueryRequest(site_id=SITE, question="hi", session_id="s", channel="text").channel == "text"
+    with pytest.raises(Exception):
+        QueryRequest(site_id=SITE, question="hi", session_id="s", channel="bogus")
 
 
 @pytest.mark.asyncio
