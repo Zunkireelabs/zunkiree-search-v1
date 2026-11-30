@@ -31,7 +31,7 @@ from app.services.education_actions import validate_block_action
 from app.services.education_grounding import build_support, check_answer
 from app.services.education_followup import RESULT_INTENTS, record_ui_state, resolve_country_switch, resolve_refinement
 from app.services.education_kb_blocks import PENDING_LABELS, SHAPE_TO_BLOCK, classify_shape, kb_block, looks_like_question
-from app.services.education_handoff import TEXT_CHANNEL, blocks_as_text, needs_human_reason
+from app.services.education_handoff import RICH_CHANNEL, TEXT_CHANNEL, blocks_as_text, needs_human_reason
 from app.services.education_leadins import KB_FOUND, KB_MISS, NEEDS_DETAILS, leadin_for
 from app.services.education_memory import DbEducationMemory
 from app.services.education_scores import extract_scores
@@ -529,9 +529,10 @@ class EducationAgentService:
                                         [b.model_dump() for b in shown])
 
         done = {"type": "done", "answer": full_answer, "suggestions": [], "sources": [], "profile_progress": progress(profile)}
-        if channel == TEXT_CHANNEL:
-            # A plain-text caller (EdgeX) cannot show cards: write them into the answer, and say whether a person should take over.
-            if card_text := blocks_as_text(shown):
+        if channel in (TEXT_CHANNEL, RICH_CHANNEL):
+            # A plain-text caller (EdgeX) cannot show cards: write them into the answer. The rich caller draws the cards
+            # itself from the ui_block events, so its answer stays the model's text only. Both: say whether a person should take over.
+            if channel == TEXT_CHANNEL and (card_text := blocks_as_text(shown)):
                 done["answer"] = (full_answer + "\n\n" if full_answer else "") + card_text
             reason = needs_human_reason(question=question, kb_miss=kb_miss, grounding_empty=grounding_empty)
             done["needs_human"] = reason is not None

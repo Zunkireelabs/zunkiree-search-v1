@@ -7,6 +7,9 @@ cards are written into the answer as lines of text. The hand-off signal is set f
 import re
 
 TEXT_CHANNEL = "text"
+# Same trusted server caller, but it draws the cards itself: the answer stays the model's text only (cards are NOT written
+# into it); the hand-off signal is added exactly as for TEXT_CHANNEL.
+RICH_CHANNEL = "edgex_rich"
 
 # A visitor asking for a person rather than an answer. Deliberately specific: "counselling" or "counselor fee" alone must not match.
 _ASKS_FOR_PERSON = re.compile(

@@ -223,8 +223,8 @@ class QueryRequest(BaseModel):
     )
     channel: str | None = Field(
         None,
-        pattern="^(chat|voice|instagram|text)$",
-        description="Response channel: 'chat' (default), 'voice', 'instagram' or 'text' (plain text only, for a server caller such as EdgeX) — selects a response-shape profile",
+        pattern="^(chat|voice|instagram|text|edgex_rich)$",
+        description="Response channel: 'chat' (default), 'voice', 'instagram' or 'text' (plain text only, for a server caller such as EdgeX), 'edgex_rich' (EdgeX server caller that draws the cards itself: ui_block events + text-only answer + needs_human signal) — selects a response-shape profile",
     )
     # P4 (Orca A2): tenant context from the gateway. All optional; absent = today's behaviour.
     channel_open: bool | None = Field(None, description="False when the channel is closed (no handoff possible)")
