@@ -185,6 +185,10 @@ def _turn_intent(question: str, block_action: dict | None, catalog: Catalog, pro
     return detect_intent(question, catalog, profile)
 
 
+# The model telling the student it lacks the detail (the no-card fallback prompt asks for exactly this wording).
+_DECLINES = re.compile(r"\b(don'?t|do not|doesn'?t|does not|cannot|can'?t) (have|find|see|state|say)\b.{0,40}\b(detail|information|info|steps?|documents?)", re.I)
+
+
 class EducationAgentService:
     def __init__(self):
         self.client = get_openai_client("chat_retry")
@@ -317,6 +321,7 @@ class EducationAgentService:
         chunks: list[dict] = []   # knowledge-base text retrieved this turn; also what a free-text answer may rest on
         kb_miss = False
         kb_single_fact = False
+        kb_list_shape = False     # the no-card fallback was for a checklist/process question
         grounding_empty = False   # the grounding check could back nothing in the reply: same as no knowledge-base answer
         if intent is None and block_action is None and shape_request is None:
             logger.info("[EDU] no_rule_match chars=%d words=%d lang=%s question_like=%s", len(question), len(question.split()),
@@ -347,11 +352,13 @@ class EducationAgentService:
                         f"The student now sees '{block.title}' right below your reply, built from the knowledge base. "
                         "Write ONE short, natural sentence introducing it (like 'Here's how it works:'). "
                         "Do not repeat its contents and do not say 'component', 'interactive' or 'guide'."))
-                elif chunks and shape in ("timeline", "offerings"):
-                    # No card could be built, but the knowledge base did return text: "how long does the UK visa take?" or "do you offer
-                    # scholarships?" is often a single fact. Let the model answer from that text only; the grounding check still applies.
-                    # Step-by-step and checklist questions stay a strict miss: the model must never write steps from general knowledge.
+                elif chunks:
+                    # No card could be built, but the knowledge base did return text. "how long does the UK visa take?" is often a
+                    # single fact; a checklist/process card can also fail to build while the chunks do hold the answer. Let the model
+                    # answer from that text only; the grounding check still applies and an empty result still ends as KB_MISS.
+                    # It must never write steps or documents that are not in the text (see the prompt below).
                     kb_single_fact = True
+                    kb_list_shape = shape in ("checklist", "process")
                 else:
                     kb_miss = True
                     if settings.education_compositions:
@@ -381,7 +388,13 @@ class EducationAgentService:
                 "The knowledge base does NOT contain a clear answer to this question. Say you don't have that detail "
                 "(you may mention only what the knowledge base does say) and offer to connect them with a counselor. "
                 "Do NOT explain how it generally works or list steps, documents or requirements from general knowledge.")})
-        if kb_single_fact:
+        if kb_single_fact and kb_list_shape:
+            messages.append({"role": "system", "content": (
+                "No card could be built for this question, but the knowledge base text above may still answer it. Answer in plain "
+                "text, in at most four short sentences, listing ONLY the documents, requirements or steps that the knowledge base "
+                "text above states, in its own wording. If it states none of them, say you don't have that detail and offer to "
+                "connect them with a counselor. Never add a document, requirement or step from general knowledge.")})
+        elif kb_single_fact:
             messages.append({"role": "system", "content": (
                 "No step-by-step, checklist or timeline card fits this question. Answer in one to three sentences using ONLY the "
                 "knowledge base text above. If that text does not state the answer, say you don't have that detail and offer to connect "
@@ -404,7 +417,7 @@ class EducationAgentService:
 
             kwargs = {"tools": tools} if tools else {}
             response = await self.client.chat.completions.create(
-                model=self.model, messages=messages, max_tokens=200, temperature=0.2, stream=True, **kwargs,
+                model=self.model, messages=messages, max_tokens=(350 if kb_list_shape else 200), temperature=0.2, stream=True, **kwargs,
             )
 
             current_text = ""
@@ -441,6 +454,15 @@ class EducationAgentService:
                         shown.append(counselor)
                         yield {"type": "ui_block", "block": counselor.model_dump()}
                 yield {"type": "token", "data": final_text}
+
+            if kb_list_shape and not kb_miss and final_text.strip() and _DECLINES.search(final_text):
+                # The model, given only the retrieved text, said it doesn't have the detail: that is a knowledge-base miss like any
+                # other (counselor button on screen, a person is flagged to take over).
+                kb_miss = True
+                if settings.education_compositions and not any(b.type == "quick_chips" for b in shown):
+                    counselor = counselor_block(catalog)
+                    shown.append(counselor)
+                    yield {"type": "ui_block", "block": counselor.model_dump()}
 
             if not tool_calls_data:
                 full_answer = final_text

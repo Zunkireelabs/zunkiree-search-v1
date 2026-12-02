@@ -381,13 +381,15 @@ async def test_acknowledgement_with_nothing_to_continue_goes_to_the_llm():
 
 @pytest.mark.asyncio
 async def test_when_the_knowledge_base_lacks_the_answer_the_llm_is_told_not_to_fill_the_gap():
-    """The screenshot bug: 'what's the visa process' got steps from the model's own general knowledge."""
+    """The screenshot bug: 'what's the visa process' got steps from the model's own general knowledge. With chunks but no card, the
+    model may answer only from those chunks (never general knowledge); with no chunks at all it stays a strict miss (see
+    test_education_kb_routing_and_fallback.py)."""
     agent = make_agent([json.dumps({"found": False}), [_chunk("I don't have the visa steps; a counselor can help.")]],
                        chunks=PROCESS_CHUNKS)
     events = await run(agent, "what's the visa process")
     assert blocks_of(events) == []
     notes = [m["content"] for m in agent.client.calls[1]["messages"] if m["role"] == "system"]
-    assert any("does NOT contain a clear answer" in n and "general knowledge" in n for n in notes)
+    assert any("ONLY the documents, requirements or steps" in n and "general knowledge" in n for n in notes)
     assert "tools" in agent.client.calls[1]                       # so it can offer the counselor card
     prompt = agent.client.calls[1]["messages"][0]["content"]
     assert "do NOT explain how it generally works" in prompt and "NO STALLING" in prompt
