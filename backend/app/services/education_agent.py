@@ -29,6 +29,7 @@ from app.services.clinic_agent import _LANGUAGE_DIRECTIVES  # reuse the SAME str
 from app.services.education_catalog import Catalog, get_catalog
 from app.services.education_compositions import chip_intent, compose, counselor_block, normalized_args
 from app.services.education_actions import validate_block_action
+from app.services.education_label_echo import match_shown_label
 from app.services.education_grounding import build_support, check_answer
 from app.services.education_followup import RESULT_INTENTS, record_ui_state, resolve_country_switch, resolve_refinement
 from app.services.education_kb_blocks import PENDING_LABELS, SHAPE_TO_BLOCK, classify_shape, kb_block, looks_like_question
@@ -222,6 +223,14 @@ class EducationAgentService:
         memory = self.memory_for(db)
         profile = await memory.load_profile(customer_id, session_id)
         history, seen_titles = await memory.load_history(customer_id, session_id)
+
+        # A tap sent as plain text (the Inbox chat can only send text): a message that is exactly the label of a chip, tile or option shown
+        # in the LAST assistant turn becomes the tap it stands for. It then takes the validated path below, so a label can never do more
+        # than the tap could. Anything else stays a normal question.
+        if block_action is None and settings.education_label_echo:
+            block_action = match_shown_label(question, await memory.last_assistant_blocks(customer_id, session_id))
+            if block_action:
+                logger.info("[EDU] label echo -> %s block=%s action=%s", block_action["blockType"], str(block_action["blockId"])[:40], str(block_action["actionId"])[:20])
 
         if block_action and settings.education_validate_block_actions:
             origin = await memory.find_block(customer_id, session_id, str(block_action.get("blockId") or ""))

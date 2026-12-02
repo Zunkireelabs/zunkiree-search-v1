@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     # something that block offered (see education_actions.py). A rejected tap is dropped and the turn continues as
     # plain typed text. On by default; the switch exists for emergency rollback.
     education_validate_block_actions: bool = True
+    education_label_echo: bool = True  # a typed message equal to a chip/tile/option label from the last assistant turn is treated as that tap
     # Education agent: show a result card together with its companions (profile summary, next-step buttons) as a fixed
     # composition per intent (education_compositions.py). Off = the single card only. On by default.
     education_compositions: bool = True

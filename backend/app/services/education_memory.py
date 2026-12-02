@@ -106,6 +106,13 @@ class DbEducationMemory:
                         return upgrade_stored_block(b)
         return None
 
+    async def last_assistant_blocks(self, customer_id: uuid.UUID, session_id: str) -> list[dict]:
+        """The blocks of the most recent assistant message in this session (empty if none): what the student could tap right now."""
+        for row in reversed(await self._recent(customer_id, session_id, 6)):
+            if row.role == "assistant":
+                return [upgrade_stored_block(b) for b in row.blocks]
+        return []
+
     async def _recent(self, customer_id: uuid.UUID, session_id: str, limit: int) -> list[WidgetMessage]:
         rows = (await self.db.execute(
             select(WidgetMessage)
@@ -166,6 +173,12 @@ class InMemoryEducationMemory:
                     if b.get("block_id") == block_id:
                         return upgrade_stored_block(b)
         return None
+
+    async def last_assistant_blocks(self, customer_id, session_id) -> list[dict]:
+        for msg in reversed(self.messages[(customer_id, session_id)][-6:]):
+            if msg["role"] == "assistant":
+                return [upgrade_stored_block(b) for b in msg["blocks"]]
+        return []
 
     async def load_history(self, customer_id, session_id, limit: int = HISTORY_FOR_LLM):
         rows = self.messages[(customer_id, session_id)][-limit:]
