@@ -1,6 +1,7 @@
 import hmac
 import json
 import logging
+import time
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -15,6 +16,7 @@ from app.models import Customer, QueryLog, DocumentChunk, WidgetConfig
 from app.api.origin_guard import require_allowed_origin
 from app.utils.rate_limit import CHAT_LIMIT, enforce as enforce_rate_limit, enforce_session as enforce_session_limit
 from app.utils.log_redaction import question_for_log
+from app.services.search_timing import start_timer
 from app.services.query import get_query_service
 from app.services.verification import (
     get_or_create_session,
@@ -563,6 +565,7 @@ async def submit_query_stream(
     """
     Submit a question and receive a streamed AI-generated answer via SSE.
     """
+    request_started = time.perf_counter()      # the per-step timing line's "total" counts from here
     if not query.question or not query.question.strip():
         raise HTTPException(
             status_code=400,
@@ -742,6 +745,9 @@ async def submit_query_stream(
 
     async def event_stream():
         prefix_sent = False
+        # One timing line per request (ids and numbers only; see search_timing.py): where the milliseconds went.
+        timer = start_timer(query.site_id, query.channel or "chat")
+        timer.started = request_started
         try:
             # Route ecommerce customers to agentic pipeline
             if customer.website_type == "ecommerce":
@@ -866,6 +872,8 @@ async def submit_query_stream(
             else:
                 message = _stream_failure_message(question_to_answer)
             yield f"data: {json.dumps({'type': 'error', 'message': message})}\n\n"
+        finally:
+            timer.log()
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 

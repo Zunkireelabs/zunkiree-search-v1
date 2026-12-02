@@ -16,6 +16,7 @@ render text (shape per channel, no per-channel logic here).
 import json
 import logging
 import re
+import time
 import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +37,7 @@ from app.services.education_leadins import KB_FOUND, KB_MISS, NEEDS_DETAILS, lea
 from app.services.education_memory import DbEducationMemory
 from app.services.education_scores import extract_scores
 from app.services.education_sources import link_for_turn
+from app.services.search_timing import record as record_step
 from app.services.education_understanding import decide as decide_understanding, understand
 from app.services.education_profile import (
     FIELD_LABELS, apply_block_action, apply_updates, display_value, missing_slots, progress, set_field,
@@ -328,7 +330,9 @@ class EducationAgentService:
                         detect_language(question), looks_like_question(question))
         if intent is None and (block_action is None or shape_request):
             query_text = shape_request["query"] if shape_request else question
+            shape_started = time.perf_counter()
             shape = shape_request["shape"] if shape_request else await classify_shape(self.client, self.model, question)
+            record_step("shape", (time.perf_counter() - shape_started) * 1000)
             if shape:
                 # Tell the widget what's coming so it can show a matching skeleton instead of a frozen screen.
                 yield {"type": "ui_pending", "block_type": SHAPE_TO_BLOCK[shape], "label": PENDING_LABELS[shape]}
@@ -342,7 +346,9 @@ class EducationAgentService:
 
             # Open question -> interactive component built from that knowledge-base text, by the answer's shape.
             if shape:
+                block_started = time.perf_counter()
                 block = await kb_block(self.client, self.model, profile, shape, query_text, chunks)
+                record_step("kb_block", (time.perf_counter() - block_started) * 1000)
                 if block:
                     shown.append(block)
                     yield {"type": "ui_block", "block": block.model_dump()}
@@ -416,13 +422,18 @@ class EducationAgentService:
             await db.commit()  # release the pooler connection before each LLM round-trip
 
             kwargs = {"tools": tools} if tools else {}
+            llm_started = time.perf_counter()
             response = await self.client.chat.completions.create(
                 model=self.model, messages=messages, max_tokens=(350 if kb_list_shape else 200), temperature=0.2, stream=True, **kwargs,
             )
 
             current_text = ""
             tool_calls_data: dict[int, dict] = {}
+            first_token_seen = False
             async for chunk in response:
+                if not first_token_seen:
+                    first_token_seen = True
+                    record_step("llm_first_token", (time.perf_counter() - llm_started) * 1000)
                 delta = chunk.choices[0].delta
                 if delta.content:
                     current_text += delta.content
@@ -437,12 +448,15 @@ class EducationAgentService:
                     if tc.function and tc.function.arguments:
                         slot["arguments"] += tc.function.arguments
 
+            record_step("llm_total", (time.perf_counter() - llm_started) * 1000)
             final_text = current_text
             if grounding_on and current_text.strip():
+                grounding_started = time.perf_counter()
                 checked = check_answer(
                     current_text,
                     build_support(chunks, catalog, profile, [b.fallback_text for b in shown], question),
                     catalog, brand_name)
+                record_step("grounding", (time.perf_counter() - grounding_started) * 1000)
                 final_text = checked.text
                 if checked.dropped:
                     logger.info("[EDU] grounding dropped=%d kept=%d kinds=%s", checked.dropped, checked.kept, sorted(set(checked.reasons)))

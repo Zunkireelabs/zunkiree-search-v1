@@ -86,6 +86,9 @@ class Settings(BaseSettings):
     max_query_length: int = 500
     top_k_chunks: int = 5
     confidence_threshold: float = 0.25
+    # Skip the rerank LLM call when it cannot change which chunks are kept (no more candidates than slots): it would only reorder them.
+    # true (default) = skip; false = always rerank in the ambiguous zone, as before.
+    search_rerank_skip_no_trim: bool = True
 
     # LLM Configuration
     llm_provider: str = "openai"  # Future: anthropic, azure, etc.

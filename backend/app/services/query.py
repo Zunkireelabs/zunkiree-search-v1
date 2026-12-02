@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import time
 import hashlib
 import logging
@@ -10,6 +11,7 @@ from app.models.business_profile import BusinessProfile
 from app.services.embeddings import get_embedding_service
 from app.services.vector_store import get_vector_store_service
 from app.services.llm import get_llm_service
+from app.services.search_timing import timed
 from app.utils.chunking import count_tokens
 from app.config import get_settings
 
@@ -71,21 +73,41 @@ class QueryService:
             chunks_for_llm, top_score, avg_score, threshold, rerank_triggered,
             retrieval_mode, retrieval_empty, no_data_status (None | "processing" | "empty")
         """
-        # Generate query embedding
-        query_embedding = await self.embedding_service.create_embedding(question)
-
         # Hybrid retrieval: vector + keyword
         initial_fetch_k = 8
+        keyword_query = f"{question} {user_email}" if user_email else question
+
+        # The query embedding is a network call (OpenAI) that does not touch the database, and the keyword search is a database
+        # query that does not need the embedding: run them side by side instead of one after the other. The database session is
+        # only used by the keyword search while the embedding is in flight, so no second connection is needed. The keyword result
+        # is the same list as before; only its timing moved.
+        async def _embed() -> list[float]:
+            with timed("embed"):
+                return await self.embedding_service.create_embedding(question)
+
+        async def _keyword() -> list[str]:
+            # List B: Postgres full-text keyword search (boost with email if verified)
+            with timed("keyword"):
+                return await self._keyword_search(db, customer.id, keyword_query, limit=initial_fetch_k)
+
+        embedded, keyword_found = await asyncio.gather(_embed(), _keyword(), return_exceptions=True)
+        # Same error precedence as when they ran one after the other: an embedding failure was always raised first.
+        if isinstance(embedded, BaseException):
+            raise embedded
+        if isinstance(keyword_found, BaseException):
+            raise keyword_found
+        query_embedding, keyword_ids = embedded, keyword_found
 
         logger.warning("[QUERY-TRACE] pinecone_namespace=%s site_id_filter=%s initial_fetch_k=%s embedding_dim=%d", site_id, site_id, initial_fetch_k, len(query_embedding))
 
         # List A: Pinecone vector search
-        vector_matches = await self.vector_store.query_vectors(
-            query_vector=query_embedding,
-            namespace=site_id,
-            top_k=initial_fetch_k,
-            site_id=site_id,
-        )
+        with timed("vector"):
+            vector_matches = await self.vector_store.query_vectors(
+                query_vector=query_embedding,
+                namespace=site_id,
+                top_k=initial_fetch_k,
+                site_id=site_id,
+            )
         vector_ids = [match["id"] for match in vector_matches]
         logger.warning("[QUERY-TRACE] vector_results_ids=%s", vector_ids[:5])
 
@@ -130,9 +152,6 @@ class QueryService:
             site_id, top_score or 0, adaptive_top_k, rerank_needed, fusion_top_n,
         )
 
-        # List B: Postgres full-text keyword search (boost with email if verified)
-        keyword_query = f"{question} {user_email}" if user_email else question
-        keyword_ids = await self._keyword_search(db, customer.id, keyword_query, limit=initial_fetch_k)
         logger.warning("[QUERY-TRACE] keyword_results_ids=%s", keyword_ids[:5])
 
         # Fuse results via Reciprocal Rank Fusion
@@ -156,7 +175,8 @@ class QueryService:
             logger.info("[QUERY-TRACE] No fused matches, LLM will attempt general knowledge answer site_id=%s", site_id)
 
         # Fetch full chunk content from PostgreSQL (defense-in-depth: filter by customer_id)
-        db_chunks = await self._fetch_chunks_by_vector_ids(db, fused_ids, customer.id)
+        with timed("chunks"):
+            db_chunks = await self._fetch_chunks_by_vector_ids(db, fused_ids, customer.id)
 
         logger.warning("[QUERY-TRACE] postgres_chunks=%d customer_id=%s vector_ids_requested=%d", len(db_chunks), customer.id, len(fused_ids))
         if len(db_chunks) < len(fused_ids):
@@ -186,13 +206,21 @@ class QueryService:
         # Adaptive reranking for ambiguous queries (dynamic top_n based on adaptive_top_k)
         rerank_triggered = False
         retrieval_mode = "hybrid"
-        if rerank_needed and not skip_rerank and len(chunks_for_llm) > 1:
-            rerank_top_n = min(adaptive_top_k, len(chunks_for_llm))
-            chunks_for_llm = await self.llm_service.rerank_chunks(
-                question=question,
-                chunks=chunks_for_llm,
-                top_n=rerank_top_n,
-            )
+        rerank_top_n = min(adaptive_top_k, len(chunks_for_llm))
+        # Reranking is one more LLM call (~3 s). It only pays when it can change WHICH chunks are kept, i.e. when there are more
+        # candidates than slots (8 candidates, 5 slots in the 0.40-0.60 score band). With no more candidates than slots (a clearly
+        # low top score keeps all 8; a small knowledge base returns 3) it could only reorder them, so it is skipped. Set
+        # SEARCH_RERANK_SKIP_NO_TRIM=false to restore the old always-rerank behaviour.
+        rerank_can_trim = len(chunks_for_llm) > rerank_top_n
+        if rerank_needed and not skip_rerank and len(chunks_for_llm) > 1 and not rerank_can_trim and settings.search_rerank_skip_no_trim:
+            logger.info("[ADAPTIVE] site_id=%s rerank_skipped=no_trim candidates=%d slots=%d", site_id, len(chunks_for_llm), rerank_top_n)
+        elif rerank_needed and not skip_rerank and len(chunks_for_llm) > 1:
+            with timed("rerank"):
+                chunks_for_llm = await self.llm_service.rerank_chunks(
+                    question=question,
+                    chunks=chunks_for_llm,
+                    top_n=rerank_top_n,
+                )
             rerank_triggered = True
             retrieval_mode = "hybrid_rerank"
             logger.info(
