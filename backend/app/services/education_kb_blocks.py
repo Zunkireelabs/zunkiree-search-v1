@@ -222,14 +222,19 @@ async def extract_block(client, model: str, shape: str, question: str, chunks: l
         data = json.loads(resp.choices[0].message.content)
     except Exception as e:
         logger.warning("[EDU-KB] extraction failed: %s", e)
+        logger.info("[EDU] kb_block none shape=%s reason=extraction_error chunks=%d", shape, len(chunks))
         return None
 
     if not isinstance(data, dict) or not data.get("found"):
+        logger.info("[EDU] kb_block none shape=%s reason=%s chunks=%d", shape,
+                    "llm_found_false" if isinstance(data, dict) else "bad_json_shape", len(chunks))
         return None
 
     corpus = _tokens(" ".join(c["content"] for c in chunks))
     items = _grounded_items(spec, data.get(spec.list_key), corpus)
     if len(items) < spec.min_items:
+        logger.info("[EDU] kb_block none shape=%s reason=too_few_grounded_items kept=%d min=%d chunks=%d",
+                    shape, len(items), spec.min_items, len(chunks))
         return None
 
     page_titles = {c.get("source_title") or "Source" for c in chunks}
@@ -246,6 +251,7 @@ async def extract_block(client, model: str, shape: str, question: str, chunks: l
         )
     except BlockValidationError as e:
         logger.warning("[EDU-KB] extracted %s block failed validation: %s", shape, e)
+        logger.info("[EDU] kb_block none shape=%s reason=block_validation chunks=%d", shape, len(chunks))
         return None
 
 

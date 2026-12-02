@@ -225,11 +225,13 @@ async def test_a_knowledge_base_card_is_introduced_by_code_after_one_extraction_
 
 @pytest.mark.asyncio
 async def test_a_knowledge_base_miss_says_it_has_no_such_detail_and_points_to_the_counselor_button():
-    agent = make_agent([json.dumps({"found": False})], chunks=PROCESS_CHUNKS)
+    # No knowledge-base text at all: the fixed line, no LLM call. (With chunks but no card the model answers from those chunks
+    # only: see test_education_kb_routing_and_fallback.py.)
+    agent = make_agent([], chunks=[])
     events = await run(agent, "What is the application process?")
     assert streamed_text(events) == KB_MISS and "I don't have that detail" in KB_MISS
     assert [b["type"] for b in blocks_of(events)] == ["quick_chips"]
-    assert len(agent.client.calls) == 1
+    assert len(agent.client.calls) == 0
 
 
 @pytest.mark.asyncio
