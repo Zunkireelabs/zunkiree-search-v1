@@ -37,7 +37,7 @@ def catalog():
 # ---- each card's sentence ----
 
 def test_welcome_names_the_brand(catalog):
-    assert say("welcome", {}, catalog) == "Hi! I'm Admizz's study-abroad assistant. Where would you like to start?"
+    assert say("welcome", {}, catalog) == "Hi! I'm Admizz AI. Where would you like to start?"
 
 
 @pytest.mark.parametrize("kind,expected", [
@@ -184,7 +184,7 @@ async def test_the_sentence_is_saved_with_the_message_so_a_reload_shows_it():
 async def test_the_greeting_and_the_guided_steps_need_no_llm():
     agent = make_agent([])
     welcome = await run(agent, "hi")
-    assert streamed_text(welcome) == "Hi! I'm Admizz's study-abroad assistant. Where would you like to start?"
+    assert streamed_text(welcome) == "Hi! I'm Admizz AI. Where would you like to start?"
     tile = blocks_of(welcome)[0]
     action = {"blockId": tile["block_id"], "blockType": "journey_cards", "actionId": "start", "values": {"journey": "find"},
               "displayText": "Find the right country"}
