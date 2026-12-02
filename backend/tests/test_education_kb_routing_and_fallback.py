@@ -22,6 +22,9 @@ def catalog():
     "how do I apply to a UK university",
     "visa documents for Canada",
     "What documents do I need for a UK student visa?",
+    "entry requirements for MSc computer science in UK",
+    "list the visa documents for UK",
+    "show me the steps to apply to a university in Canada",
 ])
 def test_requirement_and_how_to_apply_questions_never_become_a_course_search(catalog, question):
     result = detect_intent(question, catalog)
@@ -30,6 +33,8 @@ def test_requirement_and_how_to_apply_questions_never_become_a_course_search(cat
 
 @pytest.mark.parametrize("question", [
     "MSc data science in the UK", "which universities offer law", "masters in nursing", "what are the fees for the MBA",
+    "masters in business process management in UK", "Show me courses in UK with IELTS 6",
+    "courses with no IELTS requirement in UK", "universities in UK that accept PTE",
 ])
 def test_real_course_searches_still_work(catalog, question):
     result = detect_intent(question, catalog)

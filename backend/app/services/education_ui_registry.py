@@ -102,11 +102,20 @@ _COURSES = _rx(r"\bcourses?\b", r"\bprogram(me)?s?\b", r"\bdegrees?\b", r"\buniv
                r"\b(msc|mba|llm|bsc|beng)\b", r"\b(masters?|bachelors?|undergraduate|postgraduate)\b.{0,20}\b(in|of)\b")
 # Requirements / documents / visa / "how do I apply" are knowledge-base questions, even when a country, level or the word
 # "university" is in them ("IELTS for masters in Australia"): they must never become a course search.
+# "process" / "steps" only count next to apply/application/admission/visa/enrol ("masters in business process management" is a course search).
 _KB_QUESTION = _rx(r"\b(ielts|toefl|pte|duolingo)\b", r"\benglish (language )?(test|score|requirements?|proficiency)\b",
                    r"\bvisas?\b", r"\bdocuments?\b", r"\bpaperwork\b", r"\brequirements?\b",
-                   r"\bsteps?\b", r"\bprocess\b", r"\bprocedure\b",
+                   r"\b(application|admission|visa|enrol\w*|appl(y|ying)) (process|procedure|steps?)\b",
+                   r"\bsteps? (to|for) (apply|get|getting|study|studying)\b",
                    r"\bhow (do|can|should|to) (i|we) (apply|get started|start|begin|enrol|enroll|proceed)\b",
                    r"\bhow to apply\b", r"\bwhat (do|should|must) i (need|bring|prepare|submit)\b")
+# An explicit ask for a LIST of courses / universities stays a course search even if it mentions IELTS or PTE. Checked before
+# _KB_QUESTION. "a university" (singular, "apply to a university in Canada") is not a list ask. "list" / "show me" count only
+# with a course-ish object, so "list the visa documents" or "show me the steps" stay knowledge-base questions.
+_LIST_ASK = _rx(r"\b(courses|programs|programmes)\b",
+                r"\b(list|show|find|give) (me )?(of |all |the |some |any )?(\w+ ){0,3}(courses?|programs?|programmes?|universities|colleges|degrees)\b",
+                r"\bwhich (universities|colleges)\b",
+                r"\buniversities\b.{0,30}\b(accept|offer|require)")
 _GREETING = _rx(r"^(hi+|hello+|hey+|hola|namaste|namaskar|greetings|good (morning|afternoon|evening))\b[\s!.,?]*$")
 
 
@@ -161,7 +170,7 @@ def university_or_courses(q: str, catalog: Catalog, mentioned: list[str], *, nam
             return "courses", _course_args(university=named[0], terms=terms, level=level)
         return "university", {"university": named[0]}
     if asks_courses and not named_only:
-        if _KB_QUESTION.search(q):
+        if _KB_QUESTION.search(q) and not _LIST_ASK.search(q):
             return None     # a requirements / visa / how-to-apply question: fall through to the knowledge base
         return "courses", _course_args(country=mentioned[0] if len(mentioned) == 1 else None, terms=terms, level=level)
     return None
