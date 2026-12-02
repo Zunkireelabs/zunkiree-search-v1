@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     # hold backs, or that offer universities/programs we have no data for (see education_grounding.py). The reply is sent
     # once checked instead of word by word. Off = streamed unchecked.
     education_grounding_check: bool = True
+    # Education agent: for the site_ids listed here (comma list, English only) a knowledge-base miss on a SAFE topic gets a short,
+    # hedged, code-checked general answer, and a miss on a RESTRICTED topic gets a clear sentence, both without handing the chat to a
+    # person (see education_general.py). Empty (default) = off everywhere: behaviour is exactly as before.
+    education_general_answers_sites: str = ""
     # Education agent: one small temperature-0 AI call reads what a typed message MEANS (any wording or language) as fixed choices only:
     # a topic, a country that exists in the catalog, a few validated numbers, a confidence (see education_understanding.py). The code
     # validates every field and builds every card and link itself; the AI writes nothing a student sees. Below the confidence floor, on

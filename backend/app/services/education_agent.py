@@ -30,10 +30,11 @@ from app.services.education_catalog import Catalog, get_catalog
 from app.services.education_compositions import chip_intent, compose, counselor_block, normalized_args
 from app.services.education_actions import validate_block_action
 from app.services.education_label_echo import match_shown_label
+from app.services.education_general import general_allowed, general_enabled, general_reply, link_matches_topic, strip_dangling_connector
 from app.services.education_grounding import build_support, check_answer
 from app.services.education_followup import RESULT_INTENTS, record_ui_state, resolve_country_switch, resolve_refinement
 from app.services.education_kb_blocks import PENDING_LABELS, SHAPE_TO_BLOCK, classify_shape, kb_block, looks_like_question
-from app.services.education_handoff import RICH_CHANNEL, TEXT_CHANNEL, blocks_as_text, needs_human_reason
+from app.services.education_handoff import RICH_CHANNEL, TEXT_CHANNEL, asks_for_person, blocks_as_text, needs_human_reason
 from app.services.education_leadins import KB_FOUND, KB_MISS, NEEDS_DETAILS, leadin_for
 from app.services.education_memory import DbEducationMemory
 from app.services.education_scores import extract_scores
@@ -336,6 +337,13 @@ class EducationAgentService:
         kb_single_fact = False
         kb_list_shape = False     # the no-card fallback was for a checklist/process question
         grounding_empty = False   # the grounding check could back nothing in the reply: same as no knowledge-base answer
+        # General answers (education_general.py): only for a switched-on site, English, a typed question on the knowledge-base path, and
+        # a visitor who did not ask for a person. Everything else is exactly as before.
+        general_on = (settings.education_grounding_check and detect_language(question) == "en" and general_enabled(site_id)
+                      and block_action is None and intent is None and not asks_for_person(question))
+        general_pending = False       # a miss (or a dropped safe answer) is waiting to be turned into a general / restricted reply
+        general_topic = "restricted"
+        general_basis: str | None = None   # "general" | "none" once a general-mode reply was written
         if intent is None and block_action is None and shape_request is None:
             logger.info("[EDU] no_rule_match chars=%d words=%d lang=%s question_like=%s", len(question), len(question.split()),
                         detect_language(question), looks_like_question(question))
@@ -354,6 +362,9 @@ class EducationAgentService:
             )
             chunks = retrieval.get("chunks_for_llm") or []
             context = _format_context(chunks)
+            if general_on:
+                general_topic = general_allowed(question, chunks)
+                general_pending = not chunks     # nothing retrieved: a miss before the model is asked
 
             # Open question -> interactive component built from that knowledge-base text, by the answer's shape.
             if shape:
@@ -376,6 +387,9 @@ class EducationAgentService:
                     # It must never write steps or documents that are not in the text (see the prompt below).
                     kb_single_fact = True
                     kb_list_shape = shape in ("checklist", "process")
+                elif general_on:
+                    kb_miss = True    # the card could not be built and there is no text to answer from: general mode takes over below
+                    general_pending = True
                 else:
                     kb_miss = True
                     if settings.education_compositions:
@@ -429,7 +443,7 @@ class EducationAgentService:
         loop_templated: str | None = None
         card_in_loop = False   # only the FIRST result card an LLM-called tool shows in a turn is composed and remembered
         tool_card: tuple[str, dict] | None = None   # that card's intent and args, for the page link
-        for _ in range(0 if templated else MAX_TOOL_ITERATIONS):
+        for _ in range(0 if (templated or general_pending) else MAX_TOOL_ITERATIONS):
             await db.commit()  # release the pooler connection before each LLM round-trip
 
             kwargs = {"tools": tools} if tools else {}
@@ -471,14 +485,24 @@ class EducationAgentService:
                 final_text = checked.text
                 if checked.dropped:
                     logger.info("[EDU] grounding dropped=%d kept=%d kinds=%s", checked.dropped, checked.kept, sorted(set(checked.reasons)))
-                if checked.empty:
-                    grounding_empty = True
-                    final_text = KB_MISS   # nothing in the reply could be backed: the honest answer, with the counselor button
-                    if settings.education_compositions and not any(b.type == "quick_chips" for b in shown):
-                        counselor = counselor_block(catalog)
-                        shown.append(counselor)
-                        yield {"type": "ui_block", "block": counselor.model_dump()}
-                yield {"type": "token", "data": final_text}
+                    if not checked.empty:
+                        final_text = strip_dangling_connector(final_text)   # never "However, ..." with nothing before it
+                declined = bool(kb_list_shape and final_text.strip() and _DECLINES.search(final_text))
+                if general_on and not tool_calls_data and (checked.empty or declined or (checked.dropped and general_topic == "safe")):
+                    # Hold the reply: general mode (below) writes it instead of "I don't have that detail" / a half answer.
+                    general_pending = True
+                    kb_miss = kb_miss or declined
+                    grounding_empty = checked.empty
+                    final_text = ""
+                else:
+                    if checked.empty:
+                        grounding_empty = True
+                        final_text = KB_MISS   # nothing in the reply could be backed: the honest answer, with the counselor button
+                        if settings.education_compositions and not any(b.type == "quick_chips" for b in shown):
+                            counselor = counselor_block(catalog)
+                            shown.append(counselor)
+                            yield {"type": "ui_block", "block": counselor.model_dump()}
+                    yield {"type": "token", "data": final_text}
 
             if kb_list_shape and not kb_miss and final_text.strip() and _DECLINES.search(final_text):
                 # The model, given only the retrieved text, said it doesn't have the detail: that is a knowledge-base miss like any
@@ -555,6 +579,19 @@ class EducationAgentService:
                 break
             full_answer = final_text
 
+        if general_pending:
+            result = await general_reply(
+                self.client, self.model, question=question, chunks=chunks, catalog=catalog, brand_name=brand_name,
+                topic=general_topic, site_id=site_id,
+                docs=build_support(chunks, catalog, profile, [b.fallback_text for b in shown], question))
+            general_basis = result.basis
+            kb_miss = grounding_empty = False     # answered (generally, or with a clear sentence): no hand-off for this
+            if result.chips is not None and not any(b.type == "quick_chips" for b in shown):
+                shown.append(result.chips)
+                yield {"type": "ui_block", "block": result.chips.model_dump()}
+            full_answer = result.text
+            yield {"type": "token", "data": result.text}
+
         if not full_answer and shown:
             full_answer = next((b.title for b in reversed(shown) if b.title), "")
 
@@ -564,6 +601,9 @@ class EducationAgentService:
         if link := link_for_turn(site_id, catalog, profile, question=question, intent=card_intent, intent_args=card_args,
                                  kb_chunks=chunks, kb_miss=kb_miss, understanding=understanding, min_confidence=min_confidence):
             line, url = link
+            if general_on and (kb_miss or general_basis) and not link_matches_topic(question, line, catalog):
+                link = None      # a miss or a general answer only gets a page about the same topic, never a loosely related one
+        if link:
             profile.setdefault("links_shown", []).append(url)
             suffix = ("\n\n" if full_answer else "") + line
             full_answer += suffix
@@ -583,6 +623,9 @@ class EducationAgentService:
                 done["answer"] = (full_answer + "\n\n" if full_answer else "") + card_text
             reason = needs_human_reason(question=question, kb_miss=kb_miss, grounding_empty=grounding_empty)
             done["needs_human"] = reason is not None
+            if general_enabled(site_id) and detect_language(question) == "en":
+                # Additive field, only for a switched-on site: where the answer came from. A missing field means "kb" to the caller.
+                done["answer_basis"] = general_basis or ("none" if (kb_miss or grounding_empty) else "kb")
             done["needs_human_reason"] = reason
         yield done
 
