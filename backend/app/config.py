@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     # something that block offered (see education_actions.py). A rejected tap is dropped and the turn continues as
     # plain typed text. On by default; the switch exists for emergency rollback.
     education_validate_block_actions: bool = True
+    education_label_echo: bool = True  # a typed message equal to a chip/tile/option label from the last assistant turn is treated as that tap
     # Education agent: show a result card together with its companions (profile summary, next-step buttons) as a fixed
     # composition per intent (education_compositions.py). Off = the single card only. On by default.
     education_compositions: bool = True
@@ -59,6 +60,10 @@ class Settings(BaseSettings):
     # hold backs, or that offer universities/programs we have no data for (see education_grounding.py). The reply is sent
     # once checked instead of word by word. Off = streamed unchecked.
     education_grounding_check: bool = True
+    # Education agent: for the site_ids listed here (comma list, English only) a knowledge-base miss on a SAFE topic gets a short,
+    # hedged, code-checked general answer, and a miss on a RESTRICTED topic gets a clear sentence, both without handing the chat to a
+    # person (see education_general.py). Empty (default) = off everywhere: behaviour is exactly as before.
+    education_general_answers_sites: str = ""
     # Education agent: one small temperature-0 AI call reads what a typed message MEANS (any wording or language) as fixed choices only:
     # a topic, a country that exists in the catalog, a few validated numbers, a confidence (see education_understanding.py). The code
     # validates every field and builds every card and link itself; the AI writes nothing a student sees. Below the confidence floor, on
@@ -86,6 +91,9 @@ class Settings(BaseSettings):
     max_query_length: int = 500
     top_k_chunks: int = 5
     confidence_threshold: float = 0.25
+    # Skip the rerank LLM call when it cannot change which chunks are kept (no more candidates than slots): it would only reorder them.
+    # true (default) = skip; false = always rerank in the ambiguous zone, as before.
+    search_rerank_skip_no_trim: bool = True
 
     # LLM Configuration
     llm_provider: str = "openai"  # Future: anthropic, azure, etc.

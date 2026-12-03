@@ -29,6 +29,12 @@ _CHOICE = {
 }
 
 
+def ai_name(brand_name: str) -> str:
+    """What the assistant calls itself: "Admizz AI" for the brand "Admizz" (never "Admizz AI AI")."""
+    brand = (brand_name or "").strip()
+    return brand if brand.lower().endswith(" ai") else f"{brand} AI".strip()
+
+
 def _label(catalog: Catalog, country_id) -> str | None:
     country = catalog.get(country_id) if isinstance(country_id, str) else None
     return country.label if country else None
@@ -66,7 +72,7 @@ def leadin_for(intent: str, args: dict, block: UIBlock, catalog: Catalog, brand_
 
 def _sentence(intent: str, args: dict, block: UIBlock, catalog: Catalog, brand_name: str) -> str | None:
     if intent == "welcome":
-        return f"Hi! I'm {brand_name}'s study-abroad assistant. Where would you like to start?"
+        return f"Hi! I'm {ai_name(brand_name)}. Where would you like to start?"
     if intent == "choice":
         return _CHOICE.get(block.data.get("field"))
     if intent == "budget":

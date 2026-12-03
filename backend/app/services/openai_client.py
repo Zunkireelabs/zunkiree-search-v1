@@ -47,6 +47,7 @@ already lets propagate up to its own exception handling (e.g. the
 default-RAG stream's outer `except Exception` in `api/query.py`, which
 turns it into a clean SSE `error` event).
 """
+import httpx
 from openai import AsyncOpenAI
 
 from app.config import get_settings
@@ -67,6 +68,22 @@ _PROFILES = {
 }
 
 
+# Keep connections to OpenAI open for two minutes between requests. httpx's own default drops an idle connection after 5 seconds, so a
+# chat visitor typing for 10 s paid a fresh TLS handshake on every call. The SDK's other defaults are kept (redirects, pool size).
+KEEPALIVE_EXPIRY_SECONDS = 120.0
+MAX_CONNECTIONS = 100
+MAX_KEEPALIVE_CONNECTIONS = 20
+
+
+def _http_client(timeout: float) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout, connect=5.0),
+        limits=httpx.Limits(max_connections=MAX_CONNECTIONS, max_keepalive_connections=MAX_KEEPALIVE_CONNECTIONS,
+                            keepalive_expiry=KEEPALIVE_EXPIRY_SECONDS),
+        follow_redirects=True,
+    )
+
+
 def get_openai_client(kind: str = "chat", api_key: str | None = None) -> AsyncOpenAI:
     """Build a bounded AsyncOpenAI client.
 
@@ -82,4 +99,4 @@ def get_openai_client(kind: str = "chat", api_key: str | None = None) -> AsyncOp
     settings = get_settings()
     key = api_key or settings.openai_api_key
     timeout, max_retries = _PROFILES[kind]
-    return AsyncOpenAI(api_key=key, timeout=timeout, max_retries=max_retries)
+    return AsyncOpenAI(api_key=key, timeout=timeout, max_retries=max_retries, http_client=_http_client(timeout))
