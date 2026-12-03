@@ -112,3 +112,32 @@ async def test_the_echo_is_logged_without_the_visitors_words(caplog):
         await run(agent, "UK")
     line = next(r.getMessage() for r in caplog.records if "label echo" in r.getMessage())
     assert "choice_cards" in line and "select" in line
+
+
+# ---- the budget slider answered as text ("15000 USD"): the Inbox chat's Send ----
+
+def _slider(unit="USD", lo=5000, hi=60000):
+    return {"block_id": "b-slider", "type": "range_slider", "data": {"field": "budget", "min": lo, "max": hi, "step": 1000, "value": 30000, "unit": unit}}
+
+
+@pytest.mark.parametrize("text,value", [("15000 USD", 15000), ("15000", 15000), ("$15,000", 15000), ("usd 15,000", 15000),
+                                        ("15000 USD per year", 15000), ("  20000.5 USD ", 20000.5)])
+def test_a_typed_slider_answer_becomes_the_set_value_tap(text, value):
+    assert match_shown_label(text, [_slider()]) == {"blockId": "b-slider", "blockType": "range_slider", "actionId": "set_value",
+                                                   "values": {"field": "budget", "value": value}}
+
+
+@pytest.mark.parametrize("text", ["15000 GBP", "£15000", "my budget is 15000", "15000 dollars maybe", "15k", "about 15000 usd", ""])
+def test_other_text_stays_a_question_with_a_slider_on_screen(text):
+    assert match_shown_label(text, [_slider()]) is None
+
+
+def test_the_converted_tap_is_range_checked_by_the_normal_validation():
+    from app.services.education_actions import validate_block_action
+    tap = match_shown_label("999999 USD", [_slider()])
+    assert validate_block_action(tap, _slider()) == "out_of_range"            # out of the slider's range: dropped, normal question
+    assert validate_block_action(match_shown_label("15000 USD", [_slider()]), _slider()) is None
+
+
+def test_a_number_without_a_slider_on_screen_is_a_normal_question():
+    assert match_shown_label("15000 USD", [{"block_id": "c", "type": "quick_chips", "data": {"chips": [{"id": "lead", "label": "Talk"}]}}]) is None

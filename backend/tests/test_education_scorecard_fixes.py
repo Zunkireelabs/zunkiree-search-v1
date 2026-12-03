@@ -235,3 +235,19 @@ async def test_a_partly_written_answer_is_kept_when_the_budget_runs_out(monkeypa
     agent.client.chat.completions.create = slow
     events = await run(agent, "Is a gap year allowed before I start my degree?")
     assert events[-1]["type"] == "done" and events[-1]["answer"] == "Here is the start."
+
+
+# ---- B2: the budget sent as text from the Inbox slider ----
+
+@pytest.mark.asyncio
+async def test_the_slider_value_sent_as_text_is_saved_as_the_budget_and_the_flow_moves_on():
+    agent = make_agent([])
+    events = await run(agent, "I want to go to UK for masters")
+    slider = next(e["block"] for e in events if e["type"] == "ui_block")
+    assert slider["type"] == "range_slider" and slider["data"]["unit"] == "USD"
+    value = int(slider["data"]["min"] + slider["data"]["step"] * 3)
+
+    events = await run(agent, f"{value} USD")
+    assert agent.memory.profiles[(None, "s1")]["budget"] == value                   # saved as the budget answer
+    block = next(e["block"] for e in events if e["type"] == "ui_block")
+    assert block["data"]["field"] == "intake"                                         # study level and country were already known
