@@ -19,6 +19,9 @@ from app.services.education_catalog import Catalog
 KB_FOUND = "Here's what I found in our materials."
 KB_MISS = "I don't have that detail yet. A counselor can help you with it."
 # "Which country is best for me?" before we know anything we can rank on: say why we ask, then ask the one useful thing.
+# A course search with no match. Never names a course: the buttons below it are the nearest options the catalog really has.
+NO_COURSE_NEAREST = "I couldn't find that exact course. These are the closest options we have, and a counselor can check more."
+NO_COURSE = "I couldn't find that exact course. A counselor can check more options for you."
 NEEDS_DETAILS = "To suggest countries I need a few details about you. Let's start with your yearly budget."
 
 _CHOICE = {
@@ -33,6 +36,12 @@ def ai_name(brand_name: str) -> str:
     """What the assistant calls itself: "Admizz AI" for the brand "Admizz" (never "Admizz AI AI")."""
     brand = (brand_name or "").strip()
     return brand if brand.lower().endswith(" ai") else f"{brand} AI".strip()
+
+
+def assistant_name(catalog: Catalog | None, brand_name: str) -> str:
+    """The site's own assistant name when it has one (catalog `assistant_name`), else "<brand> AI"."""
+    custom = (getattr(catalog, "assistant_name", None) or "").strip()
+    return custom or ai_name(brand_name)
 
 
 def _label(catalog: Catalog, country_id) -> str | None:
@@ -72,7 +81,7 @@ def leadin_for(intent: str, args: dict, block: UIBlock, catalog: Catalog, brand_
 
 def _sentence(intent: str, args: dict, block: UIBlock, catalog: Catalog, brand_name: str) -> str | None:
     if intent == "welcome":
-        return f"Hi! I'm {ai_name(brand_name)}. Where would you like to start?"
+        return f"Hi! I'm {assistant_name(catalog, brand_name)}. Where would you like to start?"
     if intent == "choice":
         return _CHOICE.get(block.data.get("field"))
     if intent == "budget":
@@ -97,5 +106,5 @@ def _sentence(intent: str, args: dict, block: UIBlock, catalog: Catalog, brand_n
     if intent == "eligibility":
         return f"Here's how your scores compare with {country}'s requirements."
     if intent == "cost_calculator":
-        return f"Here's a cost estimate for {country}. Drag the sliders to adjust it."
+        return f"Here's a cost estimate for {country}."
     return None

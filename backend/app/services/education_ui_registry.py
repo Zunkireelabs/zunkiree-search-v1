@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass
 
 from app.services.education_catalog import Catalog
+from app.services.education_profile import missing_slots
 from app.services.education_catalog_search import level_in_text, subject_terms, universities_in_text, without_university_names
 
 
@@ -95,7 +96,8 @@ _ABOUT_COMPANY = _rx(r"\badmizz\b", r"\byou(r)?\b", r"\bservices?\b", r"\bconsul
 _PROFILE = _rx(r"my profile", r"about me", r"what do you know", r"my details", r"summary of")
 _COUNSELOR = _rx(r"counsel+or", r"talk to (a |an )?(person|human|someone|agent)", r"call me", r"contact me",
                  r"speak (to|with)", r"book (a )?(session|consult|appointment)", r"apply now", r"help me apply")
-_START = _rx(r"study abroad", r"want to study", r"get started", r"^start$", r"help me (choose|find|pick)")
+_START = _rx(r"study abroad", r"want to (study|go|move)", r"(plan|planning|looking|hoping|like|wish) to (study|go|move)", r"get started",
+             r"^start$", r"help me (choose|find|pick)")
 _FACTS = _rx(r"tell me (more )?about", r"\babout\b", r"info(rmation)? (on|about)", r"quick facts", r"explore",
              r"what(?:'s| is| are)\s+.{0,30}\blike\b")
 _COURSES = _rx(r"\bcourses?\b", r"\bprogram(me)?s?\b", r"\bdegrees?\b", r"\buniversit(y|ies)\b", r"\bcolleges?\b",
@@ -117,6 +119,38 @@ _LIST_ASK = _rx(r"\b(courses|programs|programmes)\b",
                 r"\bwhich (universities|colleges)\b",
                 r"\buniversities\b.{0,30}\b(accept|offer|require)")
 _GREETING = _rx(r"^(hi+|hello+|hey+|hola|namaste|namaskar|greetings|good (morning|afternoon|evening))\b[\s!.,?]*$")
+
+
+# The card that collects each profile slot (slots not listed are asked in plain text).
+SLOT_CARD: dict[str, tuple[str, dict]] = {
+    "countries": ("choice", {"kind": "countries"}),
+    "study_level": ("choice", {"kind": "study_level"}),
+    "budget": ("budget", {}),
+    "intake": ("choice", {"kind": "intake"}),
+}
+
+
+def next_card(profile: dict, catalog: Catalog) -> tuple[str, dict] | None:
+    """The card for the first missing profile slot, or None when the next question is text-only / nothing is missing."""
+    for slot in missing_slots(profile):
+        if slot not in SLOT_CARD:
+            return None
+        intent, args = SLOT_CARD[slot]
+        if intent == "choice" and slot == "countries" and not catalog.countries:
+            continue
+        return intent, args
+    return None
+
+
+def stated_plan(q: str, mentioned: list[str]) -> dict:
+    """"I want to study in Canada" / "I want to go to UK for masters": the one country (and the level) the student just told us.
+    Saved as profile fields so the next question does not ask for them again. Empty when no single country is named."""
+    if len(mentioned) != 1:
+        return {}
+    updates: dict = {"focus_country": mentioned[0], "countries": [mentioned[0]]}
+    if level := level_in_text(q):
+        updates["study_level"] = level
+    return updates
 
 
 def known_country(profile: dict | None, catalog: Catalog) -> str | None:
@@ -216,5 +250,17 @@ def detect_intent(question: str, catalog: Catalog, profile: dict | None = None) 
     if len(mentioned) == 1 and _FACTS.search(q):
         return "country_facts", {"country": mentioned[0]}
     if _START.search(q):
+        plan = stated_plan(q, mentioned)
+        if plan:
+            # Save what was said and go straight to the next question instead of asking for the country again.
+            merged = {**(profile or {})}
+            for field, value in plan.items():
+                if not merged.get(field) or field == "focus_country":
+                    merged[field] = value
+            plan = {f: v for f, v in plan.items() if f != "countries" or not (profile or {}).get("countries")}
+            nxt = next_card(merged, catalog)
+            if nxt:
+                return nxt[0], {**nxt[1], "profile_updates": plan}
+            return "profile", {"profile_updates": plan}
         return "choice", {"kind": "countries"}
     return None

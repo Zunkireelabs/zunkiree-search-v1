@@ -34,7 +34,7 @@ def test_the_guard_catches_british_spelling():
 
 def test_system_prompt_names_the_ai_asks_for_american_english_and_short_answers():
     prompt = education_agent.EDUCATION_SYSTEM_PROMPT
-    assert "{brand_name} AI" in prompt
+    assert "You are {assistant_name}" in prompt
     assert "American English" in prompt
     assert "at most 3 short sentences" in prompt
 
@@ -59,6 +59,6 @@ def test_leadins_source_has_no_british_spelling():
 
 def test_general_answer_texts_are_american_english():
     from app.services import education_general as g
-    for t in (g.COUNSELLOR_LINE, g.RESTRICTED_SENTENCE, g.EMPTY_SENTENCE):
+    for t in (g.COUNSELLOR_LINE, g.RESTRICTED_SENTENCE, g.EMPTY_SENTENCE, g.COST_SENTENCE, g.OTHER_SENTENCE):
         assert _british(t) == [], t
         assert "counselor" in t

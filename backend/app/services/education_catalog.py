@@ -65,6 +65,8 @@ class CountryRecord(BaseModel):
 class Catalog(BaseModel):
     site_id: str
     currency: str = "USD"
+    # What the assistant calls itself on this site ("Admizz AI"). Empty: "<brand name> AI".
+    assistant_name: str | None = None
     status: str = "verified"
     countries: list[CountryRecord] = Field(default_factory=list)
     # Empty until a real source supplies them; nothing in the repository ships universities or courses.

@@ -10,6 +10,8 @@ Pure functions, no I/O: the caller passes the blocks of the last assistant messa
 """
 import re
 
+from app.services.money import normalize_currency
+
 _JOINING = re.compile(r"[.'\u2019`]")      # inside a word these join it up: "U.K." = "UK", "Master's" = "Masters"
 _NOT_WORD = re.compile(r"[^\w]+", re.UNICODE)
 
@@ -19,12 +21,36 @@ def normalise_label(text: str) -> str:
     return _NOT_WORD.sub(" ", _JOINING.sub("", str(text or "").casefold())).strip()
 
 
+# "15000 USD" / "$15,000" / "15000": what the Inbox chat sends when the visitor sets the budget slider and presses Send.
+_SLIDER_TEXT = re.compile(
+    r"^\s*(?P<c1>[$£€₹]|[a-z]{3})?\s*(?P<n>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<c2>[a-z]{3})?\s*(?:/\s*(?:year|yr)|per year|a year|yearly)?\s*$",
+    re.I)
+
+
+def slider_value(question: str, data: dict) -> float | None:
+    """The number in a typed slider answer, or None when the text is anything else (a different currency included)."""
+    m = _SLIDER_TEXT.match(str(question or ""))
+    if not m:
+        return None
+    unit = normalize_currency(str(data.get("unit") or ""))
+    for cur in (m["c1"], m["c2"]):
+        if cur and normalize_currency(cur) != unit:
+            return None
+    value = float(m["n"].replace(",", ""))
+    return int(value) if value.is_integer() else value
+
+
 def match_shown_label(question: str, blocks: list[dict] | None) -> dict | None:
     """The block_action for a typed label that equals one shown in `blocks`, else None. First match in block order wins."""
     wanted = normalise_label(question)
     if not wanted or not blocks:
         return None
     for block in blocks:
+        if block.get("type") == "range_slider" and block.get("block_id") and (data := block.get("data") or {}).get("field"):
+            if (value := slider_value(question, data)) is not None:
+                return {"blockId": block["block_id"], "blockType": "range_slider", "actionId": "set_value",
+                        "values": {"field": data["field"], "value": value}}
+            continue
         block_id, block_type, data = block.get("block_id"), block.get("type"), block.get("data") or {}
         if not block_id:
             continue

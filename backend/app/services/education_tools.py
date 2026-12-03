@@ -259,7 +259,7 @@ def _show_cost_calculator(args: dict, profile: dict, catalog: Catalog) -> ToolOu
         fallback_text=_text(catalog, f"{country.label} yearly cost: " + ", ".join(
             f"{p['label'].lower()} {_money(catalog.currency, p['min'], p['max'])}" for p in parts) + "."),
     )
-    return _shown(block, f"They can drag tuition and living costs for {country.label} and see the yearly total." + _caution(catalog))
+    return _shown(block, f"The student sees a yearly cost estimate for {country.label} (tuition, living costs and the total)." + _caution(catalog))
 
 
 def _show_budget_slider(args: dict, profile: dict, catalog: Catalog) -> ToolOutcome:

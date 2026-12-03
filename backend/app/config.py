@@ -71,6 +71,11 @@ class Settings(BaseSettings):
     education_ai_understanding: bool = False
     education_understanding_min_confidence: float = 0.7
     education_understanding_timeout_s: float = 4.0
+    # Speed limits for the education agent's slow path (see education_kb_blocks.py and education_agent.py). A call past its limit
+    # is given up and the turn continues without it (a plain text answer); the whole turn must finish by the budget.
+    education_shape_timeout_s: float = 3.0       # the LLM that classifies an open question when the keyword rules cannot
+    education_kb_block_timeout_s: float = 3.0    # the LLM that builds a card from the retrieved text
+    education_turn_budget_s: float = 9.0         # the agent emits "done" by then, with the best text it has
     # P4 B2: background pre-warm of the clinic org cache + one OpenAI
     # warm-up call at container start (see clinic_prewarm.py). Additive,
     # config-level rollback (vision §8.12) — default on, off flips the lane

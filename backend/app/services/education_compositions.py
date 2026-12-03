@@ -16,6 +16,7 @@ a throwaway copy of the profile), so nothing is offered that can't be delivered.
 """
 from app.schemas.ui_blocks import UIBlock, build_block
 from app.services.education_catalog import Catalog
+from app.services.education_catalog_search import CourseQuery, level_in_text, search_courses, subject_terms
 from app.services.education_followup import COUNTRY_INTENTS
 from app.services.education_tools import execute_education_tool, tool_for_intent
 
@@ -188,3 +189,29 @@ def compose(intent: str, args: dict, primary: UIBlock, profile: dict, catalog: C
             if steps:
                 blocks.append(steps)
     return blocks
+
+
+# ---- a course search with no match: the nearest real options ----
+
+def course_alternatives(args: dict, catalog: Catalog) -> list[str]:
+    """Button ids for the closest options the catalog really has when a course search finds nothing: the same country's other
+    courses, then the countries that DO have this subject, then a counselor. Only ids that lead to real results; never invented."""
+    if not catalog.courses or args.get("university"):
+        return []
+    country = _country_id(catalog, args.get("country"))
+    query = str(args.get("query") or "")
+    terms = subject_terms(query, catalog, None)
+    level = args.get("level") or level_in_text(query)
+    ids: list[str] = []
+    if country and search_courses(catalog, CourseQuery(country=country, level=None, terms=())):
+        ids.append(f"courses:{country}")                 # same country, other subjects
+    if terms:
+        for c in catalog.countries:                      # same subject, another country
+            if c.id != country and search_courses(catalog, CourseQuery(country=c.id, level=level, terms=terms)):
+                ids.append(f"courses:{c.id}")
+    return ids[: MAX_CHIPS - 1] + ["lead"]
+
+
+def course_alternatives_block(args: dict, catalog: Catalog) -> UIBlock | None:
+    ids = course_alternatives(args, catalog)
+    return _chips_block(ids, catalog) if ids else None
