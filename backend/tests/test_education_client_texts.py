@@ -55,3 +55,10 @@ def test_both_spellings_hit_the_counselor_pattern(text):
 def test_leadins_source_has_no_british_spelling():
     # scraped website text (the extractor matches the page's own "Counsellor" wording) is deliberately out of scope
     assert _british(inspect.getsource(education_leadins)) == []
+
+
+def test_general_answer_texts_are_american_english():
+    from app.services import education_general as g
+    for t in (g.COUNSELLOR_LINE, g.RESTRICTED_SENTENCE, g.EMPTY_SENTENCE):
+        assert _british(t) == [], t
+        assert "counselor" in t

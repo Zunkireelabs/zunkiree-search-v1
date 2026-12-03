@@ -23,9 +23,9 @@ from app.schemas.ui_blocks import UIBlock
 logger = logging.getLogger("zunkiree.education_general")
 settings = get_settings()
 
-COUNSELLOR_LINE = "A counsellor can confirm this for your course."
-RESTRICTED_SENTENCE = "Visa rules and amounts change often, so a counsellor will confirm the exact figure for you."
-EMPTY_SENTENCE = "I can't give a reliable answer to that here, so a counsellor will confirm it for you."
+COUNSELLOR_LINE = "A counselor can confirm this for your course."
+RESTRICTED_SENTENCE = "Visa rules and amounts change often, so a counselor will confirm the exact figure for you."
+EMPTY_SENTENCE = "I can't give a reliable answer to that here, so a counselor will confirm it for you."
 
 
 def general_enabled(site_id: str) -> bool:
@@ -192,7 +192,7 @@ KNOWLEDGE BASE:
 
 @dataclass
 class GeneralResult:
-    text: str                 # the sentence(s) the student reads, ending with the counsellor line
+    text: str                 # the sentence(s) the student reads, ending with the counselor line
     basis: str                # "general" | "none"
     chips: UIBlock | None
     topic: str                # "safe" | "restricted"
