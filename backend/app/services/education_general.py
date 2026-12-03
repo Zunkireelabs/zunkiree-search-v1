@@ -25,6 +25,8 @@ settings = get_settings()
 
 COUNSELLOR_LINE = "A counselor can confirm this for your course."
 RESTRICTED_SENTENCE = "Visa rules and amounts change often, so a counselor will confirm the exact figure for you."
+COST_SENTENCE = "Costs and amounts change often, so a counselor will confirm the exact figure for you."
+OTHER_SENTENCE = "I don't have reliable details on that yet, so a counselor will confirm it for you."
 EMPTY_SENTENCE = "I can't give a reliable answer to that here, so a counselor will confirm it for you."
 
 
@@ -67,7 +69,32 @@ _SAFE = _rx(
     r"\b(choose|choosing|pick|picking|select|selecting|decide on)\b.{0,25}\b(course|program\w*|major|subject|degree)\b",
     r"\bhow does\b.{0,40}\bwork\b", r"\bwhat (is|are) (a|an|the)\b.{0,30}\b(gpa|credit|semester|major|minor|bachelor|master|degree|diploma|transcript)\b",
     r"\bdifference between\b.{0,40}\b(bachelor|master|degree|diploma|college|university)\b",
+    # after the offer: the documents and stages themselves (a visa-specific question is still restricted above)
+    r"\boffer letters?\b", r"\b(conditional|unconditional)\b.{0,20}\boffers?\b", r"\boffers?\b.{0,20}\b(conditional|unconditional)\b",
+    r"\b(cas|i-?20|coe|loa)\b", r"\bconfirmation of enrol\w+\b", r"\bletter of acceptance\b", r"\bdeposit\b.{0,25}\boffers?\b",
+    r"\boffers?\b.{0,25}\bdeposit\b", r"\bwhat happens (after|next|then)\b",
+    r"\bhow long\b.{0,25}\b(whole |entire |full |overall )?(process|procedure|application)\b.{0,15}\b(take|takes|last)\b",
 )
+
+
+_VISA_TOPIC = _rx(r"\bvisas?\b", r"\bimmigration\b", r"\bpermits?\b", r"\bembassy\b", r"\bbiometrics?\b", r"\bpermanent residen\w+\b",
+                  r"\bwork rights?\b", r"\bpost[- ]?study\b", r"\bpgwp\b", r"\b(pr|ilr)\b")
+_MONEY_TOPIC = _rx(r"\bbank\b", r"\bbalance\b", r"\bfunds?\b", r"\bfunding\b", r"\bfinancial\b", r"\bsponsor\w*\b", r"\bproof of\b",
+                   r"\bfees?\b", r"\bcosts?\b", r"\btuition\b", r"\bprice[sd]?\b", r"\bpricing\b", r"\bhow much\b", r"\bbudget\b",
+                   r"\bafford\w*\b", r"\bexpens\w+\b", r"\bloans?\b", r"\bmoney\b", r"\bsalary\b", r"\bsalaries\b", r"\bcheap\w*\b",
+                   r"[$£€]", r"\b(usd|aud|cad|gbp|eur|npr|inr)\b", r"\brs\.?\s?\d", r"\d\s?(k|lakhs?|thousand|million)\b",
+                   r"\bscholarships?\b", r"\bbursar\w+\b", r"\bgrants?\b", r"\bwaivers?\b", r"\bdeposit\b")
+
+
+def restricted_sentence(question: str) -> str:
+    """The sentence for a restricted question that matches ITS topic: visa -> visa wording, money -> amounts wording, else a plain
+    'no reliable details' one (the question was restricted only because no safe pattern matched)."""
+    q = " ".join((question or "").split())
+    if _VISA_TOPIC.search(q):
+        return RESTRICTED_SENTENCE
+    if _MONEY_TOPIC.search(q):
+        return COST_SENTENCE
+    return OTHER_SENTENCE
 
 
 def general_allowed(question: str, chunks: list[dict] | None = None) -> str:
@@ -214,7 +241,7 @@ async def general_reply(client, model: str, *, question: str, chunks: list[dict]
     chips = general_chips(catalog, question)
     if topic != "safe":
         logger.info("[EDU] general_answer site=%s topic=%s basis=none dropped=0", site_id, topic)
-        return GeneralResult(f"{RESTRICTED_SENTENCE}", "none", chips, topic)
+        return GeneralResult(restricted_sentence(question), "none", chips, topic)
 
     context = "\n\n".join(f"[{c.get('source_title') or 'Source'}]\n{c.get('content', '')}" for c in chunks) or "(nothing relevant)"
     text = ""
@@ -258,3 +285,25 @@ def link_matches_topic(question: str, link_line: str, catalog: Catalog) -> bool:
     ask_words = {_stem(w) for w in re.findall(r"[a-z0-9]+", question.lower()) if len(w) > 2}
     skip = {_stem(w) for w in countries} | {_stem(w) for w in _GENERIC}
     return bool((ask_words - skip) & (title_words - skip))
+
+
+# Study destinations a visitor may ask about even when the site's catalog does not list them.
+_OTHER_COUNTRIES = ("new zealand", "ireland", "france", "netherlands", "sweden", "norway", "denmark", "finland", "italy", "spain", "japan",
+                    "south korea", "china", "singapore", "malaysia", "dubai", "uae", "poland", "hungary", "cyprus", "malta", "switzerland",
+                    "austria", "belgium", "russia", "turkey", "india", "nepal")
+
+
+def _countries_named(text: str, catalog: Catalog) -> set[str]:
+    lowered = text.lower()
+    named = {f"catalog:{c}" for c in catalog.find_in_text(text)}
+    named |= {n for n in _OTHER_COUNTRIES if re.search(rf"(?<!\w){re.escape(n)}(?!\w)", lowered)}
+    return named
+
+
+def link_country_mismatch(question: str, link_line: str, catalog: Catalog) -> bool:
+    """True when the link's title names a country and the question names a different one ("visa for New Zealand" must not link
+    "Australia Student Visa")."""
+    title = re.search(r"\[(.*?)\]", link_line)
+    in_title = _countries_named(title.group(1) if title else link_line, catalog)
+    in_question = _countries_named(question, catalog)
+    return bool(in_title and in_question and not (in_title & in_question))

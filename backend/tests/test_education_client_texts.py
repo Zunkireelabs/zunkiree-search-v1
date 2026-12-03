@@ -59,6 +59,6 @@ def test_leadins_source_has_no_british_spelling():
 
 def test_general_answer_texts_are_american_english():
     from app.services import education_general as g
-    for t in (g.COUNSELLOR_LINE, g.RESTRICTED_SENTENCE, g.EMPTY_SENTENCE):
+    for t in (g.COUNSELLOR_LINE, g.RESTRICTED_SENTENCE, g.EMPTY_SENTENCE, g.COST_SENTENCE, g.OTHER_SENTENCE):
         assert _british(t) == [], t
         assert "counselor" in t

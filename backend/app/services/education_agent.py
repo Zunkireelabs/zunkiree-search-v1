@@ -31,7 +31,7 @@ from app.services.education_catalog import Catalog, get_catalog
 from app.services.education_compositions import chip_intent, compose, counselor_block, course_alternatives_block, normalized_args
 from app.services.education_actions import validate_block_action
 from app.services.education_label_echo import match_shown_label
-from app.services.education_general import general_allowed, general_enabled, general_reply, link_matches_topic, strip_dangling_connector
+from app.services.education_general import general_allowed, general_enabled, general_reply, link_country_mismatch, link_matches_topic, strip_dangling_connector
 from app.services.education_grounding import build_support, check_answer
 from app.services.education_followup import RESULT_INTENTS, record_ui_state, resolve_country_switch, resolve_refinement
 from app.services.education_kb_blocks import PENDING_LABELS, SHAPE_TO_BLOCK, classify_shape, kb_block, looks_like_question
@@ -627,7 +627,7 @@ class EducationAgentService:
         if link := link_for_turn(site_id, catalog, profile, question=question, intent=card_intent, intent_args=card_args,
                                  kb_chunks=chunks, kb_miss=kb_miss, understanding=understanding, min_confidence=min_confidence):
             line, url = link
-            if general_on and (kb_miss or general_basis) and not link_matches_topic(question, line, catalog):
+            if general_on and (kb_miss or general_basis) and (link_country_mismatch(question, line, catalog) or not link_matches_topic(question, line, catalog)):
                 link = None      # a miss or a general answer only gets a page about the same topic, never a loosely related one
         if link:
             profile.setdefault("links_shown", []).append(url)

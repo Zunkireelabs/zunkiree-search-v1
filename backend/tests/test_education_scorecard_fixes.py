@@ -251,3 +251,74 @@ async def test_the_slider_value_sent_as_text_is_saved_as_the_budget_and_the_flow
     assert agent.memory.profiles[(None, "s1")]["budget"] == value                   # saved as the budget answer
     block = next(e["block"] for e in events if e["type"] == "ui_block")
     assert block["data"]["field"] == "intake"                                         # study level and country were already known
+
+
+# ---- general answers: matching restricted sentence, more safe topics, link country ----
+
+from app.services.education_general import (  # noqa: E402
+    COST_SENTENCE, OTHER_SENTENCE, RESTRICTED_SENTENCE, general_allowed, link_country_mismatch, restricted_sentence,
+)
+
+
+@pytest.mark.parametrize("question,sentence", [
+    ("how long does the UK visa take", RESTRICTED_SENTENCE),
+    ("do I need a permit to study in Canada", RESTRICTED_SENTENCE),
+    ("how much are the tuition fees", COST_SENTENCE),
+    ("what bank balance do I need", COST_SENTENCE),
+    ("is there a scholarship", COST_SENTENCE),
+    ("which university is the best", OTHER_SENTENCE),
+    ("can you guarantee admission", OTHER_SENTENCE),
+])
+def test_the_restricted_sentence_matches_the_topic(question, sentence):
+    assert restricted_sentence(question) == sentence
+    assert general_allowed(question) == "restricted"
+
+
+def test_the_sentences_are_exactly_as_agreed():
+    assert COST_SENTENCE == "Costs and amounts change often, so a counselor will confirm the exact figure for you."
+    assert OTHER_SENTENCE == "I don't have reliable details on that yet, so a counselor will confirm it for you."
+
+
+@pytest.mark.parametrize("question", [
+    "what happens after I get an offer letter",
+    "what is a conditional offer",
+    "conditional vs unconditional offer",
+    "what is a CAS",
+    "what is an I-20",
+    "what is a CoE",
+    "what is the LOA",
+    "do I pay a deposit after the offer",
+    "what happens after I apply",
+    "how long does the whole process take",
+    "how long does the application process take",
+])
+def test_offer_and_process_questions_are_safe_topics(question):
+    assert general_allowed(question) == "safe"
+
+
+@pytest.mark.parametrize("question", [
+    "how long does the visa process take",
+    "what is a CAS for the visa",
+    "visa after the offer letter",
+    "how much is the deposit after the offer, in dollars",
+])
+def test_visa_and_money_versions_stay_restricted(question):
+    assert general_allowed(question) == "restricted"
+
+
+@pytest.mark.asyncio
+async def test_the_reply_for_an_unsafe_non_visa_question_is_the_plain_sentence():
+    from app.services.education_general import general_reply
+    result = await general_reply(None, "m", question="which university is the best", chunks=[], docs=[], catalog=make_catalog(),
+                                 brand_name="Admizz", topic="restricted", site_id="s")
+    assert result.text == OTHER_SENTENCE
+
+
+def test_a_link_naming_another_country_is_a_mismatch():
+    catalog = make_catalog()
+    au = "More on Admizz: [Australia Student Visa](https://x.example/au-visa)"
+    assert link_country_mismatch("visa process for New Zealand", au, catalog)           # a country the catalog does not list
+    assert link_country_mismatch("visa process for Canada", au, catalog)
+    assert not link_country_mismatch("visa process for Australia", au, catalog)
+    assert not link_country_mismatch("what is the visa process", au, catalog)           # no country asked: not a mismatch
+    assert not link_country_mismatch("visa for Canada", "More on Admizz: [Student Visa Guide](https://x.example/v)", catalog)
