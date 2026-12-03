@@ -96,8 +96,11 @@ _ABOUT_COMPANY = _rx(r"\badmizz\b", r"\byou(r)?\b", r"\bservices?\b", r"\bconsul
 _PROFILE = _rx(r"my profile", r"about me", r"what do you know", r"my details", r"summary of")
 _COUNSELOR = _rx(r"counsel+or", r"talk to (a |an )?(person|human|someone|agent)", r"call me", r"contact me",
                  r"speak (to|with)", r"book (a )?(session|consult|appointment)", r"apply now", r"help me apply")
-_START = _rx(r"study abroad", r"want to (study|go|move)", r"(plan|planning|looking|hoping|like|wish) to (study|go|move)", r"get started",
+_START = _rx(r"study abroad", r"want to (study|go|move|do|pursue|take)", r"(plan|planning|looking|hoping|like|wish) to (study|go|move|do|pursue)", r"interested in (studying|doing|pursuing)", r"get started",
              r"^start$", r"help me (choose|find|pick)")
+_MONTH = r"(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)"
+# "January intake Australia": a statement of when and where, not a question
+_INTAKE_STATEMENT = _rx(rf"\b{_MONTH}\b.{{0,15}}\bintake\b", rf"\bintake\b.{{0,15}}\b{_MONTH}\b")
 _FACTS = _rx(r"tell me (more )?about", r"\babout\b", r"info(rmation)? (on|about)", r"quick facts", r"explore",
              r"what(?:'s| is| are)\s+.{0,30}\blike\b")
 _COURSES = _rx(r"\bcourses?\b", r"\bprogram(me)?s?\b", r"\bdegrees?\b", r"\buniversit(y|ies)\b", r"\bcolleges?\b",
@@ -118,6 +121,9 @@ _LIST_ASK = _rx(r"\b(courses|programs|programmes)\b",
                 r"\b(list|show|find|give) (me )?(of |all |the |some |any )?(\w+ ){0,3}(courses?|programs?|programmes?|universities|colleges|degrees)\b",
                 r"\bwhich (universities|colleges)\b",
                 r"\buniversities\b.{0,30}\b(accept|offer|require)")
+# "who are you", "what's your name", "are you a bot": answered by code with the assistant's own name
+_WHO_ARE_YOU = _rx(r"^(so )?(who|what) (are|r) (you|u)( exactly)?[\s?!.]*$", r"^(what(?:'s| is)|may i know|tell me) your name[\s?!.]*$",
+                   r"^(please )?(introduce yourself|tell me about yourself)[\s?!.]*$", r"^are (you|u) (a |an )?(bot|robot|human|real|ai|person|chatbot)\b[\s\w]*[?!.]*$")
 _GREETING = _rx(r"^(hi+|hello+|hey+|hola|namaste|namaskar|greetings|good (morning|afternoon|evening))\b[\s!.,?]*$")
 
 
@@ -142,6 +148,10 @@ def next_card(profile: dict, catalog: Catalog) -> tuple[str, dict] | None:
     return None
 
 
+_MONTH_NAMES = {m[:3].lower(): m for m in ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+                                          "October", "November", "December")}
+
+
 def stated_plan(q: str, mentioned: list[str]) -> dict:
     """"I want to study in Canada" / "I want to go to UK for masters": the one country (and the level) the student just told us.
     Saved as profile fields so the next question does not ask for them again. Empty when no single country is named."""
@@ -150,7 +160,13 @@ def stated_plan(q: str, mentioned: list[str]) -> dict:
     updates: dict = {"focus_country": mentioned[0], "countries": [mentioned[0]]}
     if level := level_in_text(q):
         updates["study_level"] = level
+    if _INTAKE_STATEMENT.search(q) and (m := re.search(rf"\b{_MONTH}\b", q, re.I)):
+        updates["intake"] = _MONTH_NAMES[m.group(1).lower()[:3]]
     return updates
+
+
+def asks_who_you_are(question: str) -> bool:
+    return bool(_WHO_ARE_YOU.match(" ".join(question.split())))
 
 
 def known_country(profile: dict | None, catalog: Catalog) -> str | None:
@@ -204,6 +220,8 @@ def university_or_courses(q: str, catalog: Catalog, mentioned: list[str], *, nam
             return "courses", _course_args(university=named[0], terms=terms, level=level)
         return "university", {"university": named[0]}
     if asks_courses and not named_only:
+        if not terms and _START.search(q) and len(mentioned) <= 1:
+            return None     # "I want to do bachelors in USA": a wish to study, no subject yet: the guided journey, not a course search
         if _KB_QUESTION.search(q) and not _LIST_ASK.search(q):
             return None     # a requirements / visa / how-to-apply question: fall through to the knowledge base
         return "courses", _course_args(country=mentioned[0] if len(mentioned) == 1 else None, terms=terms, level=level)
@@ -249,18 +267,19 @@ def detect_intent(question: str, catalog: Catalog, profile: dict | None = None) 
             return goal
     if len(mentioned) == 1 and _FACTS.search(q):
         return "country_facts", {"country": mentioned[0]}
-    if _START.search(q):
+    if _START.search(q) or (_INTAKE_STATEMENT.search(q) and len(mentioned) == 1):
         plan = stated_plan(q, mentioned)
         if plan:
             # Save what was said and go straight to the next question instead of asking for the country again.
             merged = {**(profile or {})}
             for field, value in plan.items():
-                if not merged.get(field) or field == "focus_country":
+                if not merged.get(field) or field in ("focus_country", "intake"):
                     merged[field] = value
             plan = {f: v for f, v in plan.items() if f != "countries" or not (profile or {}).get("countries")}
             nxt = next_card(merged, catalog)
             if nxt:
                 return nxt[0], {**nxt[1], "profile_updates": plan}
             return "profile", {"profile_updates": plan}
-        return "choice", {"kind": "countries"}
+        if _START.search(q):
+            return "choice", {"kind": "countries"}
     return None
