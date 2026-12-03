@@ -36,8 +36,9 @@ from app.services.education_grounding import build_support, check_answer
 from app.services.education_followup import RESULT_INTENTS, record_ui_state, resolve_country_switch, resolve_refinement
 from app.services.education_kb_blocks import PENDING_LABELS, SHAPE_TO_BLOCK, classify_shape, kb_block, looks_like_question
 from app.services.education_handoff import RICH_CHANNEL, TEXT_CHANNEL, asks_for_person, blocks_as_text, needs_human_reason
-from app.services.education_leadins import KB_FOUND, KB_MISS, NEEDS_DETAILS, NO_COURSE, NO_COURSE_NEAREST, assistant_name, leadin_for
+from app.services.education_leadins import KB_FOUND, KB_MISS, NEEDS_DETAILS, NO_COURSE, NO_COURSE_NEAREST, assistant_name, leadin_for, self_intro
 from app.services.education_memory import DbEducationMemory
+from app.services.education_politeness import NEPALI_RULE, formalize
 from app.services.education_scores import extract_scores
 from app.services.education_sources import link_for_turn
 from app.services.search_timing import record as record_step
@@ -46,7 +47,7 @@ from app.services.education_profile import (
     FIELD_LABELS, apply_block_action, apply_updates, display_value, missing_slots, progress, set_field,
 )
 from app.services.education_tools import EDUCATION_TOOLS, ToolOutcome, execute_education_tool, tool_for_intent
-from app.services.education_ui_registry import TOOL_TO_INTENT, country_goal, detect_intent, journey_intent, next_card
+from app.services.education_ui_registry import TOOL_TO_INTENT, country_goal, asks_who_you_are, detect_intent, journey_intent, next_card
 from app.services.language_detection import detect_language
 from app.services.openai_client import get_openai_client
 from app.services.query import get_query_service
@@ -57,13 +58,13 @@ settings = get_settings()
 MAX_TOOL_ITERATIONS = 3
 MAX_CONTEXT_CHUNKS = 5
 
-EDUCATION_SYSTEM_PROMPT = """You are {assistant_name}, {brand_name}'s study-abroad assistant. Be warm, professional and concise: at most 3 short sentences per reply unless the student needs a list, plain text only (no markdown, bold or links).
+EDUCATION_SYSTEM_PROMPT = """You are {assistant_name}, {brand_name}'s study-abroad assistant. When asked who you are, say "I'm {assistant_name}, {brand_name}'s study-abroad assistant" (always with your name). Be warm, professional and concise: at most 3 short sentences per reply unless the student needs a list, plain text only (no markdown, bold or links).
 
 SPELLING: Always write American English (counselor, color, enroll, program, organize, center), whatever spelling the student uses.
 
 LANGUAGE: Reply in the same language the student's LATEST message is written in. Never switch languages yourself. A tool may return a message in English; convey its outcome in the student's language.
 
-NEPALI POLITENESS: When you write Nepali (Devanagari or Romanized), always use the formal "tapai" or "hajur" (तपाईं / हजुर). NEVER use the informal "timi", "timro", "timilai" (तिमी / तिम्रो / तिमीलाई). Use "tapai ko", not "timi ko"; "tapailai", not "timilai".
+{nepali_rule}
 
 CARDS: Interactive cards (country picker, budget slider, matches, comparison, eligibility, profile, contact form) are shown by TOOLS; you cannot draw them. When the student asks something a card answers, call the tool instead of describing it in text. Never repeat numbers, countries or requirements a card already shows. If a tool says nothing was shown, follow its instruction (ask in plain text, or offer a counselor). Never write markers like [Card shown]; those are internal notes.
 
@@ -174,7 +175,14 @@ def _turn_intent(question: str, block_action: dict | None, catalog: Catalog, pro
 
 
 # The model telling the student it lacks the detail (the no-card fallback prompt asks for exactly this wording).
-_DECLINES = re.compile(r"\b(don'?t|do not|doesn'?t|does not|cannot|can'?t) (have|find|see|state|say)\b.{0,40}\b(detail|information|info|steps?|documents?)", re.I)
+_DECLINES = re.compile(r"\b(don'?t|do not|doesn'?t|does not|cannot|can'?t) (have|find|see|state|say|know)\b.{0,50}\b(details?|information|info|steps?|documents?|scores?|numbers?|figures?|requirements?|answers?|minimums?)", re.I)
+# A short reply that only refers the student to a counselor ("For more specific details, I can connect you with a counselor.") says nothing.
+_BARE_REFERRAL = re.compile(r"\b(connect|put) you (with|in touch with) (a |an |our )?counselor\b|\bspecific details\b", re.I)
+
+
+def is_decline(text: str) -> bool:
+    """The reply says it lacks the detail, or is only a referral to a counselor."""
+    return bool(_DECLINES.search(text) or (len(text) < 200 and _BARE_REFERRAL.search(text)))
 
 
 class EducationAgentService:
@@ -342,7 +350,10 @@ class EducationAgentService:
         if intent is None and block_action is None and shape_request is None:
             logger.info("[EDU] no_rule_match chars=%d words=%d lang=%s question_like=%s", len(question), len(question.split()),
                         detect_language(question), looks_like_question(question))
-        if intent is None and (block_action is None or shape_request):
+        if intent is None and block_action is None and shape_request is None and can_template and asks_who_you_are(question):
+            templated = self_intro(catalog, brand_name)    # "who are you?": code answers, always with the assistant's name
+            general_on = False
+        elif intent is None and (block_action is None or shape_request):
             query_text = shape_request["query"] if shape_request else question
             shape_started = time.perf_counter()
             shape = shape_request["shape"] if shape_request else await classify_shape(self.client, self.model, question)
@@ -397,9 +408,10 @@ class EducationAgentService:
         system_prompt = EDUCATION_SYSTEM_PROMPT.format(
             brand_name=brand_name,
             assistant_name=assistant_name(catalog, brand_name),
+            nepali_rule=NEPALI_RULE,
             profile_block=_profile_block(profile, catalog),
             context=context,
-            language_directive=_LANGUAGE_DIRECTIVES.get(detect_language(question), ""),
+            language_directive=_LANGUAGE_DIRECTIVES.get(detect_language(question), "") + (("\n" + NEPALI_RULE + "\n") if detect_language(question) != "en" else ""),
         )
 
         await memory.append_message(customer_id, session_id, "user", question)
@@ -436,6 +448,7 @@ class EducationAgentService:
         if templated:
             yield {"type": "token", "data": templated}
         grounding_on = settings.education_grounding_check and detect_language(question) == "en"
+        hold_stream = detect_language(question) != "en"   # a Nepali reply is read by the politeness guard before the student sees it
         loop_templated: str | None = None
         card_in_loop = False   # only the FIRST result card an LLM-called tool shows in a turn is composed and remembered
         tool_card: tuple[str, dict] | None = None   # that card's intent and args, for the page link
@@ -475,7 +488,7 @@ class EducationAgentService:
                 delta = chunk.choices[0].delta
                 if delta.content:
                     current_text += delta.content
-                    if not grounding_on:
+                    if not (grounding_on or hold_stream):
                         yield {"type": "token", "data": delta.content}
                 for tc in delta.tool_calls or []:
                     slot = tool_calls_data.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
@@ -500,7 +513,7 @@ class EducationAgentService:
                     logger.info("[EDU] grounding dropped=%d kept=%d kinds=%s", checked.dropped, checked.kept, sorted(set(checked.reasons)))
                     if not checked.empty:
                         final_text = strip_dangling_connector(final_text)   # never "However, ..." with nothing before it
-                declined = bool(kb_list_shape and final_text.strip() and _DECLINES.search(final_text))
+                declined = bool((kb_list_shape or general_on) and final_text.strip() and is_decline(final_text))
                 if general_on and not tool_calls_data and (checked.empty or declined or (checked.dropped and general_topic == "safe")):
                     # Hold the reply: general mode (below) writes it instead of "I don't have that detail" / a half answer.
                     general_pending = True
@@ -516,6 +529,10 @@ class EducationAgentService:
                             shown.append(counselor)
                             yield {"type": "ui_block", "block": counselor.model_dump()}
                     yield {"type": "token", "data": final_text}
+
+            elif hold_stream and current_text.strip():
+                final_text = formalize(current_text)
+                yield {"type": "token", "data": final_text}
 
             if kb_list_shape and not kb_miss and final_text.strip() and _DECLINES.search(final_text):
                 # The model, given only the retrieved text, said it doesn't have the detail: that is a knowledge-base miss like any
@@ -627,8 +644,10 @@ class EducationAgentService:
         if link := link_for_turn(site_id, catalog, profile, question=question, intent=card_intent, intent_args=card_args,
                                  kb_chunks=chunks, kb_miss=kb_miss, understanding=understanding, min_confidence=min_confidence):
             line, url = link
-            if general_on and (kb_miss or general_basis) and (link_country_mismatch(question, line, catalog) or not link_matches_topic(question, line, catalog)):
-                link = None      # a miss or a general answer only gets a page about the same topic, never a loosely related one
+            if link_country_mismatch(question, line, catalog):
+                link = None      # never a page about another country than the one asked about
+            elif general_on and (kb_miss or general_basis or card_intent is None) and not link_matches_topic(question, line, catalog):
+                link = None      # on a general-answers site a miss, a general answer or a plain question only gets a page about the same topic, never a loosely related one
         if link:
             profile.setdefault("links_shown", []).append(url)
             suffix = ("\n\n" if full_answer else "") + line

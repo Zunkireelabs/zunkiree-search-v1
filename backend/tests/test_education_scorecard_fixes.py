@@ -109,10 +109,11 @@ def test_the_admizz_test_catalog_names_the_assistant():
 # ---- A4: formal Nepali ----
 
 def test_the_prompt_asks_for_formal_nepali():
-    prompt = education_agent.EDUCATION_SYSTEM_PROMPT
-    assert "tapai" in prompt and "hajur" in prompt
-    assert all(w in prompt for w in ("timi", "timro", "timilai"))
-    assert "NEVER use the informal" in prompt
+    from app.services.education_politeness import NEPALI_RULE
+    assert "{nepali_rule}" in education_agent.EDUCATION_SYSTEM_PROMPT
+    assert "tapai" in NEPALI_RULE and "hajur" in NEPALI_RULE
+    assert all(w in NEPALI_RULE for w in ("timi", "timro", "timilai"))
+    assert "NEVER use the informal" in NEPALI_RULE
 
 
 # ---- A5: a course that isn't there ----

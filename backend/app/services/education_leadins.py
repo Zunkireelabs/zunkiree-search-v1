@@ -108,3 +108,8 @@ def _sentence(intent: str, args: dict, block: UIBlock, catalog: Catalog, brand_n
     if intent == "cost_calculator":
         return f"Here's a cost estimate for {country}."
     return None
+
+
+def self_intro(catalog: Catalog | None, brand_name: str) -> str:
+    """The answer to "who are you?": always with the assistant's own name."""
+    return f"I'm {assistant_name(catalog, brand_name)}, {brand_name}'s study-abroad assistant. Ask me anything about studying abroad."
