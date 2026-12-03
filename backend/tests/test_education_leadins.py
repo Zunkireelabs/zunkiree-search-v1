@@ -59,7 +59,7 @@ def test_budget_profile_and_form(catalog):
 def test_country_cards_name_the_country(catalog):
     assert say("country_facts", {"country": "uk"}, catalog) == "Here are the quick facts for U.K."
     assert say("eligibility", {"country": "au"}, catalog, **FULL) == "Here's how your scores compare with Australia's requirements."
-    assert say("cost_calculator", {"country": "ca"}, catalog) == "Here's a cost estimate for Canada. Drag the sliders to adjust it."
+    assert say("cost_calculator", {"country": "ca"}, catalog) == "Here's a cost estimate for Canada."
 
 
 def test_a_label_ending_in_a_full_stop_never_produces_a_double_one(catalog):
@@ -67,7 +67,7 @@ def test_a_label_ending_in_a_full_stop_never_produces_a_double_one(catalog):
                          ("eligibility", {"country": "uk"}), ("compare", {"countries": ["uk", "au"]})]:
         assert ".." not in say(intent, args, catalog, **FULL), intent
     assert say("country_facts", {"country": "uk"}, catalog) == "Here are the quick facts for U.K."
-    assert say("cost_calculator", {"country": "uk"}, catalog) == "Here's a cost estimate for U.K. Drag the sliders to adjust it."
+    assert say("cost_calculator", {"country": "uk"}, catalog) == "Here's a cost estimate for U.K."
 
 
 def test_comparison_names_two_or_three(catalog):

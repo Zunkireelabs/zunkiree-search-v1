@@ -13,6 +13,7 @@ The LLM never designs a block, and never states costs/requirements from memory.
 Channel-agnostic: every block has `fallback_text`, so voice/IG/Orca adapters can
 render text (shape per channel, no per-channel logic here).
 """
+import asyncio
 import json
 import logging
 import re
@@ -27,7 +28,7 @@ from app.models.widget_config import WidgetConfig
 from app.schemas.ui_blocks import UIBlock
 from app.services.clinic_agent import _LANGUAGE_DIRECTIVES  # reuse the SAME strings dental-city ships
 from app.services.education_catalog import Catalog, get_catalog
-from app.services.education_compositions import chip_intent, compose, counselor_block, normalized_args
+from app.services.education_compositions import chip_intent, compose, counselor_block, course_alternatives_block, normalized_args
 from app.services.education_actions import validate_block_action
 from app.services.education_label_echo import match_shown_label
 from app.services.education_general import general_allowed, general_enabled, general_reply, link_matches_topic, strip_dangling_connector
@@ -35,7 +36,7 @@ from app.services.education_grounding import build_support, check_answer
 from app.services.education_followup import RESULT_INTENTS, record_ui_state, resolve_country_switch, resolve_refinement
 from app.services.education_kb_blocks import PENDING_LABELS, SHAPE_TO_BLOCK, classify_shape, kb_block, looks_like_question
 from app.services.education_handoff import RICH_CHANNEL, TEXT_CHANNEL, asks_for_person, blocks_as_text, needs_human_reason
-from app.services.education_leadins import KB_FOUND, KB_MISS, NEEDS_DETAILS, leadin_for
+from app.services.education_leadins import KB_FOUND, KB_MISS, NEEDS_DETAILS, NO_COURSE, NO_COURSE_NEAREST, assistant_name, leadin_for
 from app.services.education_memory import DbEducationMemory
 from app.services.education_scores import extract_scores
 from app.services.education_sources import link_for_turn
@@ -45,7 +46,7 @@ from app.services.education_profile import (
     FIELD_LABELS, apply_block_action, apply_updates, display_value, missing_slots, progress, set_field,
 )
 from app.services.education_tools import EDUCATION_TOOLS, ToolOutcome, execute_education_tool, tool_for_intent
-from app.services.education_ui_registry import TOOL_TO_INTENT, country_goal, detect_intent, journey_intent
+from app.services.education_ui_registry import TOOL_TO_INTENT, country_goal, detect_intent, journey_intent, next_card
 from app.services.language_detection import detect_language
 from app.services.openai_client import get_openai_client
 from app.services.query import get_query_service
@@ -56,11 +57,13 @@ settings = get_settings()
 MAX_TOOL_ITERATIONS = 3
 MAX_CONTEXT_CHUNKS = 5
 
-EDUCATION_SYSTEM_PROMPT = """You are {brand_name} AI, {brand_name}'s study-abroad assistant. Be warm, professional and concise: at most 3 short sentences per reply unless the student needs a list, plain text only (no markdown, bold or links).
+EDUCATION_SYSTEM_PROMPT = """You are {assistant_name}, {brand_name}'s study-abroad assistant. Be warm, professional and concise: at most 3 short sentences per reply unless the student needs a list, plain text only (no markdown, bold or links).
 
 SPELLING: Always write American English (counselor, color, enroll, program, organize, center), whatever spelling the student uses.
 
 LANGUAGE: Reply in the same language the student's LATEST message is written in. Never switch languages yourself. A tool may return a message in English; convey its outcome in the student's language.
+
+NEPALI POLITENESS: When you write Nepali (Devanagari or Romanized), always use the formal "tapai" or "hajur" (तपाईं / हजुर). NEVER use the informal "timi", "timro", "timilai" (तिमी / तिम्रो / तिमीलाई). Use "tapai ko", not "timi ko"; "tapailai", not "timilai".
 
 CARDS: Interactive cards (country picker, budget slider, matches, comparison, eligibility, profile, contact form) are shown by TOOLS; you cannot draw them. When the student asks something a card answers, call the tool instead of describing it in text. Never repeat numbers, countries or requirements a card already shows. If a tool says nothing was shown, follow its instruction (ask in plain text, or offer a counselor). Never write markers like [Card shown]; those are internal notes.
 
@@ -120,15 +123,6 @@ def _profile_block(profile: dict, catalog: Catalog) -> str:
 # Taps that answer a block (the widget then shows it collapsed to a summary).
 _ANSWER_ACTIONS = {"select", "set_value", "start", "submit"}
 
-# The card that collects each profile slot. Slots not listed here are asked in plain text by the LLM.
-_SLOT_CARD: dict[str, tuple[str, dict]] = {
-    "countries": ("choice", {"kind": "countries"}),
-    "study_level": ("choice", {"kind": "study_level"}),
-    "budget": ("budget", {}),
-    "intake": ("choice", {"kind": "intake"}),
-}
-
-
 def _ask_for_budget(profile: dict, catalog: Catalog) -> ToolOutcome | None:
     """Countries can't be ranked yet. Ask the one useful thing (the yearly budget) with the slider, instead of leaving the
     reply to the LLM. None when the budget is already known (asking again would loop) or the catalog has no costs to slide over."""
@@ -139,18 +133,6 @@ def _ask_for_budget(profile: dict, catalog: Catalog) -> ToolOutcome | None:
 
 
 _ACK = re.compile(r"^(ok(ay)?|yes|yeah|yep|sure|alright|continue|next|go ahead|let'?s go|proceed)[\s.!]*$", re.I)
-
-
-def _next_card(profile: dict, catalog: Catalog) -> tuple[str, dict] | None:
-    """The card for the first missing profile slot, or None when the next question is text-only / nothing is missing."""
-    for slot in missing_slots(profile):
-        if slot not in _SLOT_CARD:
-            return None
-        intent, args = _SLOT_CARD[slot]
-        if intent == "choice" and slot == "countries" and not catalog.countries:
-            continue
-        return intent, args
-    return None
 
 
 def _turn_intent(question: str, block_action: dict | None, catalog: Catalog, profile: dict) -> tuple[str, dict] | None:
@@ -184,10 +166,10 @@ def _turn_intent(question: str, block_action: dict | None, catalog: Catalog, pro
             if profile.get("awaiting") == "recommend_country" and values.get("field") == "budget" and profile.get("budget"):
                 profile.pop("awaiting")                  # the student asked "which country is best?" and this was the missing detail:
                 return "recommend_country", {}           # finish that answer instead of moving on to the next checklist question
-            return _next_card(profile, catalog)  # None = next question is text-only, so the LLM asks it
+            return next_card(profile, catalog)  # None = next question is text-only, so the LLM asks it
         return None
     if _ACK.match(question.strip()):
-        return _next_card(profile, catalog)      # a bare "okay" keeps the guided flow moving
+        return next_card(profile, catalog)      # a bare "okay" keeps the guided flow moving
     return detect_intent(question, catalog, profile)
 
 
@@ -222,6 +204,7 @@ class EducationAgentService:
         - {"type": "tool_call", "name": "...", "status": "running"|"done"}
         - {"type": "done", "answer": "...", "suggestions": [], "sources": []}
         """
+        deadline = time.perf_counter() + settings.education_turn_budget_s   # the turn emits "done" by then, with the best text it has
         catalog = get_catalog(site_id)
         memory = self.memory_for(db)
         profile = await memory.load_profile(customer_id, session_id)
@@ -299,6 +282,8 @@ class EducationAgentService:
         if intent:
             name, args = tool_for_intent(intent[0]), dict(intent[1])
             logger.info("[EDU] intent=%s source=%s tool=%s arg_keys=%s", intent[0], source, name, sorted(args))
+            for field_name, value in (args.pop("profile_updates", None) or {}).items():
+                set_field(profile, field_name, value)   # what the student just said ("I want to study in Canada for masters")
             if goal := args.pop("goal", None):
                 profile["goal"] = goal  # remembered so the next tap (which country?) continues the same goal
             if args.get("country"):
@@ -329,6 +314,16 @@ class EducationAgentService:
                     yield {"type": "ui_block", "block": block.model_dump()}
                 if can_template:
                     templated = leadin_for(intent[0], args, outcome.block, catalog, brand_name)
+
+            elif intent[0] == "courses" and settings.education_compositions and (alt := course_alternatives_block(args, catalog)):
+                # No course matches: offer the nearest real options (buttons from the catalog) and a counselor, never an invented course.
+                shown.append(alt)
+                yield {"type": "ui_block", "block": alt.model_dump()}
+                outcome = ToolOutcome(alt, "No course in the catalog matches that. The student now sees buttons for the closest options the "
+                                      "catalog has. Say in one short sentence that you couldn't find that exact course and that a counselor "
+                                      "can check more. Do not name or suggest any course.")
+                if can_template:
+                    templated = NO_COURSE_NEAREST if len(alt.data["chips"]) > 1 else NO_COURSE
 
         # Knowledge-base lookup: for free-form questions and for "How to apply"; never for card turns or taps.
         context = "(not needed for this turn)"
@@ -401,6 +396,7 @@ class EducationAgentService:
 
         system_prompt = EDUCATION_SYSTEM_PROMPT.format(
             brand_name=brand_name,
+            assistant_name=assistant_name(catalog, brand_name),
             profile_block=_profile_block(profile, catalog),
             context=context,
             language_directive=_LANGUAGE_DIRECTIVES.get(detect_language(question), ""),
@@ -443,19 +439,36 @@ class EducationAgentService:
         loop_templated: str | None = None
         card_in_loop = False   # only the FIRST result card an LLM-called tool shows in a turn is composed and remembered
         tool_card: tuple[str, dict] | None = None   # that card's intent and args, for the page link
+        budget_hit = False     # the turn ran out of its time budget (settings.education_turn_budget_s)
         for _ in range(0 if (templated or general_pending) else MAX_TOOL_ITERATIONS):
             await db.commit()  # release the pooler connection before each LLM round-trip
 
             kwargs = {"tools": tools} if tools else {}
             llm_started = time.perf_counter()
-            response = await self.client.chat.completions.create(
-                model=self.model, messages=messages, max_tokens=(350 if kb_list_shape else 200), temperature=0.2, stream=True, **kwargs,
-            )
+            if deadline - llm_started <= 0:
+                budget_hit = True
+                break
+            try:
+                response = await asyncio.wait_for(self.client.chat.completions.create(
+                    model=self.model, messages=messages, max_tokens=(350 if kb_list_shape else 200), temperature=0.2, stream=True, **kwargs,
+                ), timeout=deadline - llm_started)
+            except asyncio.TimeoutError:
+                budget_hit = True
+                break
 
             current_text = ""
             tool_calls_data: dict[int, dict] = {}
             first_token_seen = False
-            async for chunk in response:
+            chunks_iter = response.__aiter__()
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(chunks_iter.__anext__(), timeout=max(deadline - time.perf_counter(), 0.01))
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    budget_hit = True    # past the budget: keep the text so far, drop any half-written tool call
+                    tool_calls_data = {}
+                    break
                 if not first_token_seen:
                     first_token_seen = True
                     record_step("llm_first_token", (time.perf_counter() - llm_started) * 1000)
@@ -578,6 +591,19 @@ class EducationAgentService:
                 yield {"type": "token", "data": loop_templated}
                 break
             full_answer = final_text
+
+        if budget_hit:
+            logger.warning("[EDU] turn budget hit (%.0fs): returning the best text so far, chars=%d blocks=%d",
+                           settings.education_turn_budget_s, len(full_answer), len(shown))
+            general_pending = False   # no time for another model call
+            if not full_answer.strip() and not shown:
+                full_answer = KB_MISS     # nothing to show: the honest sentence, with the counselor button
+                kb_miss = True
+                yield {"type": "token", "data": KB_MISS}
+                if settings.education_compositions:
+                    counselor = counselor_block(catalog)
+                    shown.append(counselor)
+                    yield {"type": "ui_block", "block": counselor.model_dump()}
 
         if general_pending:
             result = await general_reply(

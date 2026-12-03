@@ -20,12 +20,14 @@ clearly contain the answer, every item is checked against the retrieved text,
 and the pages used are attached as `sources`. Single-fact answers ("is it
 free?") have no shape and stay plain text.
 """
+import asyncio
 import hashlib
 import json
 import logging
 import re
 from dataclasses import dataclass
 
+from app.config import get_settings
 from app.schemas.ui_blocks import BlockValidationError, UIBlock, build_block, is_current, upgrade_stored_block
 
 logger = logging.getLogger("zunkiree.education_kb_blocks")
@@ -86,12 +88,13 @@ def _rx(*patterns: str) -> re.Pattern:
 
 # Order matters: first match wins.
 _RULES: list[tuple[str, re.Pattern]] = [
-    ("process", _rx(r"\bprocess\b", r"\bprocedure\b", r"\bsteps?\b", r"how to apply",
+    ("process", _rx(r"\bprocess\b", r"\bprocedure\b", r"\bsteps?\b", r"how to apply", r"\bhow (does|do) (the )?(application|admission|visa)\b",
                     r"how (do|can|should|to) (i|we) (apply|get started|start|begin|enrol|enroll|proceed)",
                     r"how does .{0,40} work", r"what happens (after|next|then)", r"\bwalk me through\b")),
-    ("checklist", _rx(r"\bdocuments?\b", r"\brequirements?\b", r"\bchecklist\b",
+    ("checklist", _rx(r"\bdocuments?\b", r"\bpaperwork\b", r"\bpapers (do|should|must|are)\b", r"\brequirements?\b", r"\bchecklist\b",
                       r"what (do|should|must) i (need|bring|prepare|submit|have)", r"what.{0,20}(needed|required)")),
-    ("timeline", _rx(r"\bdeadlines?\b", r"\btimeline\b", r"\bintake dates?\b", r"how long", r"\bschedule\b", r"by when",
+    ("timeline", _rx(r"\bdeadlines?\b", r"\btimeline\b", r"\bintake dates?\b", r"how long", r"how (much time|many (days|weeks|months|years))", r"\bhow soon\b", r"\bprocessing times?\b",
+                     r"\bschedule\b", r"by when",
                      r"when (do|does|should|can|is|are).{0,30}(apply|start|begin|intake|open|close)")),
     ("offerings", _rx(r"\bservices?\b", r"what (do|does|can) .{0,30}(offer|provide|help)", r"how (can|do|does) .{0,30}help",
                       r"what can (you|admizz)", r"\boffer(s|ed|ing)?\b", r"\bcourses?\b", r"\bprograms?\b",
@@ -127,7 +130,7 @@ async def classify_shape(client, model: str, question: str) -> str | None:
         return _llm_shape_cache[key]
 
     try:
-        resp = await client.chat.completions.create(
+        resp = await asyncio.wait_for(client.chat.completions.create(
             model=model, temperature=0, max_tokens=20,
             response_format={"type": "json_object"},
             messages=[
@@ -138,10 +141,10 @@ async def classify_shape(client, model: str, question: str) -> str | None:
                     "or a statement about themselves).")},
                 {"role": "user", "content": question},
             ],
-        )
+        ), timeout=get_settings().education_shape_timeout_s)
         picked = json.loads(resp.choices[0].message.content).get("shape")
-    except Exception as e:  # classification must never break a turn
-        logger.warning("[EDU-KB] shape classification failed: %s", e)
+    except Exception as e:  # classification must never break a turn (a timeout is the same as "no shape": the answer path continues)
+        logger.warning("[EDU-KB] shape classification failed: %r", e)
         return None
 
     result = picked if picked in SHAPES else None
@@ -210,7 +213,7 @@ async def extract_block(client, model: str, shape: str, question: str, chunks: l
     if not chunks:
         return None
     try:
-        resp = await client.chat.completions.create(
+        resp = await asyncio.wait_for(client.chat.completions.create(
             model=model, temperature=0, max_tokens=900,
             response_format={"type": "json_object"},
             messages=[
@@ -218,10 +221,10 @@ async def extract_block(client, model: str, shape: str, question: str, chunks: l
                     component=spec.component, json_format=spec.json_format, context=_context(chunks))},
                 {"role": "user", "content": question},
             ],
-        )
+        ), timeout=get_settings().education_kb_block_timeout_s)
         data = json.loads(resp.choices[0].message.content)
     except Exception as e:
-        logger.warning("[EDU-KB] extraction failed: %s", e)
+        logger.warning("[EDU-KB] extraction failed: %r", e)
         logger.info("[EDU] kb_block none shape=%s reason=extraction_error chunks=%d", shape, len(chunks))
         return None
 

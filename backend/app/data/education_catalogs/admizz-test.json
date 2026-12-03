@@ -2,6 +2,7 @@
   "site_id": "admizz-test",
   "status": "PLACEHOLDER",
   "note": "SAMPLE NUMBERS for local UI testing only. NOT Admizz data and NOT verified. Replace with the real Admizz catalog (status: verified) before any real tenant uses it.",
+  "assistant_name": "Admizz AI",
   "currency": "$",
   "budget_step": 1000,
   "countries": [
