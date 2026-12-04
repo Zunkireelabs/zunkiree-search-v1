@@ -5,6 +5,7 @@ from collections import OrderedDict
 
 from app.config import get_settings
 from app.services.openai_client import get_openai_client
+from app.services.openai_keys import openai_key_for_site
 
 settings = get_settings()
 logger = logging.getLogger("zunkiree.embeddings")
@@ -52,8 +53,11 @@ class QueryEmbeddingCache:
 
 
 class EmbeddingService:
-    def __init__(self, kind: str = "embeddings", cache: QueryEmbeddingCache | None = None):
-        self.client = get_openai_client(kind)
+    def __init__(self, kind: str = "embeddings", cache: QueryEmbeddingCache | None = None, *, site_id: str | None = None):
+        # `site_id` is set only for a site on its own OpenAI key (see openai_keys.py); the model and dimensions are the same either
+        # way, so vectors stored with one key and queried with the other still match.
+        key = openai_key_for_site(site_id)
+        self.client = get_openai_client(kind, api_key=key, key_profile_site=site_id) if key else get_openai_client(kind)
         self.model = settings.embedding_model
         self.dimensions = settings.embedding_dimensions
         # Only the hot retrieval service ("embeddings") caches; the background (ingestion) service does not.
@@ -100,14 +104,30 @@ _embedding_service: EmbeddingService | None = None
 _background_embedding_service: EmbeddingService | None = None
 
 
-def get_embedding_service() -> EmbeddingService:
+# Embedding services for sites on their own OpenAI key, one per (kind, site). Never used for a site on the global key.
+_site_embedding_services: dict[tuple[str, str], EmbeddingService] = {}
+
+
+def _site_embedding_service(kind: str, site_id: str) -> EmbeddingService:
+    cache_key = (kind, site_id)
+    if cache_key not in _site_embedding_services:
+        _site_embedding_services[cache_key] = EmbeddingService(kind=kind, site_id=site_id)
+    return _site_embedding_services[cache_key]
+
+
+def get_embedding_service(site_id: str | None = None) -> EmbeddingService:
+    """The hot-path embedding service. With a `site_id` that uses its own OpenAI key, a service bound to that key; else the global one."""
+    if openai_key_for_site(site_id):
+        return _site_embedding_service("embeddings", site_id)
     global _embedding_service
     if _embedding_service is None:
         _embedding_service = EmbeddingService()
     return _embedding_service
 
 
-def get_background_embedding_service() -> EmbeddingService:
+def get_background_embedding_service(site_id: str | None = None) -> EmbeddingService:
+    if openai_key_for_site(site_id):
+        return _site_embedding_service("background", site_id)
     global _background_embedding_service
     if _background_embedding_service is None:
         _background_embedding_service = EmbeddingService(kind="background")

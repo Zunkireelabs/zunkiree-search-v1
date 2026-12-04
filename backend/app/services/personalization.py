@@ -3,6 +3,7 @@ import logging
 from openai import AsyncOpenAI
 from app.config import get_settings
 from app.services.openai_client import get_openai_client
+from app.services.openai_keys import get_site_client
 
 logger = logging.getLogger("zunkiree.personalization")
 
@@ -11,11 +12,12 @@ settings = get_settings()
 _client: AsyncOpenAI | None = None
 
 
-def _get_client() -> AsyncOpenAI:
+def _get_client(site_id: str | None = None) -> AsyncOpenAI:
     global _client
     if _client is None:
         _client = get_openai_client("chat")
-    return _client
+    # A site on its own OpenAI key gets a client bound to it; every other site shares the global-key client.
+    return get_site_client("chat", site_id, _client)
 
 
 _REGISTRATION_KEYWORDS = [
@@ -47,7 +49,7 @@ def _keyword_match_intent(question: str, lead_intents: list[dict]) -> dict | Non
 
 
 async def classify_query(
-    question: str, lead_intents: list[dict] | None = None
+    question: str, lead_intents: list[dict] | None = None, site_id: str | None = None
 ) -> dict:
     """
     Three-way query classifier.
@@ -56,6 +58,8 @@ async def classify_query(
       {"type": "general"}
       {"type": "personal"}
       {"type": "lead", "intent": "<intent_name>", "signup_fields": [...]}
+
+    `site_id` is passed only for a site that may use its own OpenAI key (openai_keys.py); None means the global key.
 
     Process:
     1. Keyword pre-screen against lead_intents (no API call)
@@ -72,7 +76,7 @@ async def classify_query(
         matched = _keyword_match_intent(question, lead_intents)
         if matched and matched.get("intent"):
             # Step 2: Confirm with LLM
-            confirmed = await _confirm_lead_intent(question, matched)
+            confirmed = await _confirm_lead_intent(question, matched, site_id)
             if confirmed:
                 logger.info(
                     "[CLASSIFY] question=%r type=lead intent=%s",
@@ -85,15 +89,15 @@ async def classify_query(
                 }
 
     # Step 3: Fall back to personal/general classification
-    is_personal = await _classify_personal_or_general(question)
+    is_personal = await _classify_personal_or_general(question, site_id)
     result_type = "personal" if is_personal else "general"
     logger.info("[CLASSIFY] question=%r type=%s", question[:60], result_type)
     return {"type": result_type}
 
 
-async def _confirm_lead_intent(question: str, intent: dict) -> bool:
+async def _confirm_lead_intent(question: str, intent: dict, site_id: str | None = None) -> bool:
     """Use LLM to confirm a keyword-matched lead intent."""
-    client = _get_client()
+    client = _get_client(site_id)
     try:
         response = await client.chat.completions.create(
             model="gpt-4o-mini",
@@ -121,9 +125,9 @@ async def _confirm_lead_intent(question: str, intent: dict) -> bool:
         return True
 
 
-async def _classify_personal_or_general(question: str) -> bool:
+async def _classify_personal_or_general(question: str, site_id: str | None = None) -> bool:
     """Classify whether a question requires user identity to answer."""
-    client = _get_client()
+    client = _get_client(site_id)
     try:
         response = await client.chat.completions.create(
             model="gpt-4o-mini",

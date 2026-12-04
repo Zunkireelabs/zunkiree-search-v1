@@ -703,7 +703,10 @@ async def submit_query_stream(
                     v_session.pending_question = question_to_answer
                     v_session.state = "email_requested"
                     if has_lead_intents:
-                        classification = await classify_query(question_to_answer, lead_intents_config or None)
+                        classification = await classify_query(
+                            question_to_answer, lead_intents_config or None,
+                            site_id=query.site_id if customer.website_type == "education" else None,   # an education site on its own OpenAI key
+                        )
                         if classification["type"] == "lead":
                             v_session.detected_intent = classification["intent"]
                             v_session.intent_signup_fields = json.dumps(classification.get("signup_fields", []))

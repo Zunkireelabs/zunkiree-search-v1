@@ -65,6 +65,7 @@ class QueryService:
         user_email: str | None = None,
         *,
         skip_rerank: bool = False,
+        key_site_id: str | None = None,
     ) -> dict:
         """
         Shared retrieval pipeline used by both streaming and non-streaming paths.
@@ -73,6 +74,11 @@ class QueryService:
             chunks_for_llm, top_score, avg_score, threshold, rerank_triggered,
             retrieval_mode, retrieval_empty, no_data_status (None | "processing" | "empty")
         """
+        # A site on its own OpenAI key (education agent passes key_site_id) embeds and reranks with that key; everyone else keeps the
+        # shared global-key services. Same embedding model either way, so stored vectors still match.
+        embedding_service = get_embedding_service(key_site_id) if key_site_id else self.embedding_service
+        llm_service = get_llm_service(site_id=key_site_id) if key_site_id else self.llm_service
+
         # Hybrid retrieval: vector + keyword
         initial_fetch_k = 8
         keyword_query = f"{question} {user_email}" if user_email else question
@@ -83,7 +89,7 @@ class QueryService:
         # is the same list as before; only its timing moved.
         async def _embed() -> list[float]:
             with timed("embed"):
-                return await self.embedding_service.create_embedding(question)
+                return await embedding_service.create_embedding(question)
 
         async def _keyword() -> list[str]:
             # List B: Postgres full-text keyword search (boost with email if verified)
@@ -216,7 +222,7 @@ class QueryService:
             logger.info("[ADAPTIVE] site_id=%s rerank_skipped=no_trim candidates=%d slots=%d", site_id, len(chunks_for_llm), rerank_top_n)
         elif rerank_needed and not skip_rerank and len(chunks_for_llm) > 1:
             with timed("rerank"):
-                chunks_for_llm = await self.llm_service.rerank_chunks(
+                chunks_for_llm = await llm_service.rerank_chunks(
                     question=question,
                     chunks=chunks_for_llm,
                     top_n=rerank_top_n,
