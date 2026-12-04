@@ -9,6 +9,11 @@ class Settings(BaseSettings):
 
     # OpenAI
     openai_api_key: str
+    # Optional second key for chosen education tenants (e.g. Admizz, which has its own OpenAI budget). Every other tenant keeps
+    # openai_api_key. A site uses this key only when it is listed in education_openai_key_sites AND the key is set; either one empty
+    # means the global key (today's behaviour). See app/services/openai_keys.py.
+    education_openai_api_key: str = ""
+    education_openai_key_sites: str = ""  # comma-separated site ids, e.g. "admizz-test,admizz"
 
     # Pinecone
     pinecone_api_key: str
@@ -41,6 +46,41 @@ class Settings(BaseSettings):
     # the lane's 2-socket DB budget and CPU doing Stella work that belongs to
     # the main prod API container. One lane, one job. See P2 brief §4 B2.
     enable_inbound_dispatcher: bool = True
+    # Run Base.metadata.create_all() at startup. Default on = unchanged behavior. Stage and prod share one
+    # Supabase DB, so with this on a new model auto-creates its table there without migration review.
+    # Set AUTO_CREATE_TABLES=false once schema changes are migration-only.
+    auto_create_tables: bool = True
+    # Education agent: accept a tapped UI action only if it points at a block shown in this session and asks for
+    # something that block offered (see education_actions.py). A rejected tap is dropped and the turn continues as
+    # plain typed text. On by default; the switch exists for emergency rollback.
+    education_validate_block_actions: bool = True
+    education_label_echo: bool = True  # a typed message equal to a chip/tile/option label from the last assistant turn is treated as that tap
+    # Education agent: show a result card together with its companions (profile summary, next-step buttons) as a fixed
+    # composition per intent (education_compositions.py). Off = the single card only. On by default.
+    education_compositions: bool = True
+    # Education agent: the one-line sentence that introduces a card is written by code from the card itself (English
+    # only; see education_leadins.py) instead of by the LLM, which sometimes contradicted the card. Off = LLM-written.
+    education_template_leadins: bool = True
+    # Education agent: check the plain text the LLM writes (English only) and drop sentences that make a risky claim nothing we
+    # hold backs, or that offer universities/programs we have no data for (see education_grounding.py). The reply is sent
+    # once checked instead of word by word. Off = streamed unchecked.
+    education_grounding_check: bool = True
+    # Education agent: for the site_ids listed here (comma list, English only) a knowledge-base miss on a SAFE topic gets a short,
+    # hedged, code-checked general answer, and a miss on a RESTRICTED topic gets a clear sentence, both without handing the chat to a
+    # person (see education_general.py). Empty (default) = off everywhere: behaviour is exactly as before.
+    education_general_answers_sites: str = ""
+    # Education agent: one small temperature-0 AI call reads what a typed message MEANS (any wording or language) as fixed choices only:
+    # a topic, a country that exists in the catalog, a few validated numbers, a confidence (see education_understanding.py). The code
+    # validates every field and builds every card and link itself; the AI writes nothing a student sees. Below the confidence floor, on
+    # a failure or on a timeout the keyword rules decide exactly as before. Off by default.
+    education_ai_understanding: bool = False
+    education_understanding_min_confidence: float = 0.7
+    education_understanding_timeout_s: float = 4.0
+    # Speed limits for the education agent's slow path (see education_kb_blocks.py and education_agent.py). A call past its limit
+    # is given up and the turn continues without it (a plain text answer); the whole turn must finish by the budget.
+    education_shape_timeout_s: float = 3.0       # the LLM that classifies an open question when the keyword rules cannot
+    education_kb_block_timeout_s: float = 3.0    # the LLM that builds a card from the retrieved text
+    education_turn_budget_s: float = 9.0         # the agent emits "done" by then, with the best text it has
     # P4 B2: background pre-warm of the clinic org cache + one OpenAI
     # warm-up call at container start (see clinic_prewarm.py). Additive,
     # config-level rollback (vision §8.12) — default on, off flips the lane
@@ -61,12 +101,19 @@ class Settings(BaseSettings):
     max_query_length: int = 500
     top_k_chunks: int = 5
     confidence_threshold: float = 0.25
+    # Skip the rerank LLM call when it cannot change which chunks are kept (no more candidates than slots): it would only reorder them.
+    # true (default) = skip; false = always rerank in the ambiguous zone, as before.
+    search_rerank_skip_no_trim: bool = True
 
     # LLM Configuration
     llm_provider: str = "openai"  # Future: anthropic, azure, etc.
     llm_model: str = "gpt-4o-mini"  # Default: cheap, fast model
     llm_model_premium: str = "gpt-4o"  # Premium: for complex/enterprise queries
     llm_temperature: float = 0.3
+    # SBAL-Z13 F7: bound on the voice knowledge prefetch (seconds). A real
+    # setting (env VOICE_KNOWLEDGE_PREFETCH_TIMEOUT_S) so F7 can be tuned or
+    # effectively switched off (large value) as a config flip with rollback.
+    voice_knowledge_prefetch_timeout_s: float = 1.5
     llm_max_tokens: int = 500
     # SBAL demo-hardening (review on #127): the clinic agent's non-voice
     # retry (clinic_agent.py) uses a DIFFERENT model than the one that just
@@ -144,8 +191,12 @@ class Settings(BaseSettings):
     edgex_hrgoel_tenant_slug: str = ""
     edgex_hrgoel_form_slug: str = ""
     edgex_hrgoel_integration_key: str = ""
+    # Shared secret EdgeX sends as X-EdgeX-Key when it calls /query/stream for an education tenant (website-chat AI replies).
+    # Unset = the header is ignored and the endpoint behaves exactly as before.
+    edgex_server_key: str = ""
 
     # Meta Messaging / Chatbot
+    meta_app_id: str = ""
     meta_app_secret: str = ""
     meta_verify_token: str = ""
     chatbot_encryption_key: str = ""  # Fernet key for encrypting page_access_tokens

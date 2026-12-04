@@ -17,13 +17,25 @@ from openai import APIConnectionError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.database import async_session_maker
 from app.services.openai_client import get_openai_client
 from app.models.customer import Customer
 from app.models.widget_config import WidgetConfig
 from app.services.clinic_tools import (
     build_clinic_tools,
+    bump_flow_turns,
+    get_flow_turns,
+    reset_flow_turns,
     bump_missing_asks,
+    clear_missing_details,
     execute_clinic_tool,
+    fold_spoken_phone_in_text,
+    get_missing_details,
+    is_handed_off,
+    mark_handed_off,
+    set_missing_details,
+    to_e164,
+    phone_is_plausible,
     get_awaiting_confirmation,
     get_readback_lang,
     get_sticky_language,
@@ -240,6 +252,10 @@ def _fix_catalog_translit(text: str) -> str:
 # stage turn (13.7s TTFT stall, 17 tokens); 6s + one retry on the fallback
 # model + ~0.6s tool + a normal ~3.7s final answer keeps a 2-iteration turn
 # under ~16s. Non-voice keeps its own 8s/6s budget.
+# SBAL-Z13 F7: the voice knowledge prefetch runs BEFORE the first LLM call, so
+# none of the per-attempt LLM timeouts cover it. Measured 5 ms..5.4 s on the
+# same lane; the cheap case is single-digit ms, so 1.5 s abandons only the tail.
+VOICE_KNOWLEDGE_PREFETCH_TIMEOUT_S = get_settings().voice_knowledge_prefetch_timeout_s
 VOICE_ATTEMPT_TIMEOUT_S = 6.0
 VOICE_RETRY_TIMEOUT_S = 6.0
 
@@ -335,6 +351,48 @@ def _is_synthetic_or_neutral_text(text: str) -> bool:
     )
 
 
+# SBAL-Z13 F10: one bare non-Devanagari token ("Lashes.") is a service name or a
+# filler word, not evidence the caller switched language.
+def _is_single_latin_token(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped or any("\u0900" <= c <= "\u097f" for c in stripped):
+        return False
+    return len(stripped.split()) == 1
+
+
+# SBAL-Z13 F9: voice has no markdown renderer — TTS reads the markers aloud.
+# Streamed chunks split at word boundaries, so a line-start marker ("1.") can
+# arrive without its trailing space; the lookaheads below allow that, and the
+# stripper carries "are we at a line start" across chunks.
+_VOICE_LINE_MARKER = re.compile(r"^([ \t]*)(?:#{1,6}(?=\s|$)|[-*+\u2022](?=\s|$)|\d{1,3}[.)](?=\s|$))[ \t]*")
+_VOICE_INLINE_MARKUP = re.compile(r"\*\*|__|`+|(?<!\w)\*(?=\S)|(?<=\S)\*(?!\w)")
+
+
+class _VoiceMarkdownStripper:
+    def __init__(self) -> None:
+        self.at_line_start = True
+
+    def feed(self, text: str) -> str:
+        if not text:
+            return text
+        out = []
+        for i, line in enumerate(text.split("\n")):
+            if i > 0:
+                out.append("\n")
+                self.at_line_start = True
+            if self.at_line_start:
+                line = _VOICE_LINE_MARKER.sub(r"\1", line, count=1)
+            line = _VOICE_INLINE_MARKUP.sub("", line)
+            if line.strip():
+                self.at_line_start = False
+            out.append(line)
+        return "".join(out)
+
+
+def strip_markdown_for_voice(text: str) -> str:
+    return _VoiceMarkdownStripper().feed(text)
+
+
 # SBAL-Z8 F3: the IG slot-chip prompt (chatbot_webhooks.py) was a hardcoded
 # English "Pick a time:" regardless of the conversation's language.
 # Review on #131: mixed_ne_en is Latin-script code-switching — those
@@ -380,6 +438,18 @@ _MISSING_DETAILS_HANDOFF_BY_LANG = {
     "mixed_ne_en": "Maaf garnuhos, tapaiko bibaran bujhna sakina. Kripaya clinic lai sidhai sampark garnuhos{phone}, uniharule book garidinuhunchha.",
 }
 HANDOFF_AT_ASK = 3
+# SBAL-Z14 F17: a session that has gone mid_booking_flow (a live date anchor)
+# and not reached prepare_booking status=ok within this many turns is handed
+# off, whoever is stuck and whatever the reason. Counted per session.
+BOOKING_FLOW_MAX_TURNS = 6
+# SBAL-Z14 F16: said instead of another ask once the booking attempt has been
+# handed off. The handoff line itself is said exactly once.
+_HANDED_OFF_ACK_BY_LANG = {
+    "en": "Okay. Let me know if there's anything else I can help with.",
+    "ne_romanized": "Thik chha. Aru kehi madat chahiyema bhannuhos.",
+    "ne_devanagari": "ठीक छ। अरू केही मद्दत चाहिएमा भन्नुहोस्।",
+    "mixed_ne_en": "Thik chha. Aru kehi madat chahiyema bhannuhos.",
+}
 
 # SBAL-Z9 F3: Devanagari templates localized end to end — Nepali month,
 # numeral day, and a spoken-style time ("बिहान १० बजे") so a template can't
@@ -475,6 +545,63 @@ def _slot_parts(pending: dict, lang: str) -> tuple[str, str, str]:
     if lang in ("ne_devanagari", "mixed_ne_en"):
         return weekday, str(date_obj.day).translate(_TO_DEVANAGARI_DIGITS), _MONTH_NE[date_obj.month - 1]
     return weekday, str(date_obj.day), date_obj.strftime("%B")
+
+
+# SBAL-Z14 F15: while a booking detail is outstanding the model does not
+# author the reply. A turn in which the model calls ANY tool is progress and
+# is left alone; a text-only turn is discarded and replaced by our own ask at
+# the current escalation level (ask -> variant -> handoff). Nothing here reads
+# the model's prose. SBAL-Z10's _ASK_KEYWORDS classifier is gone.
+_LETTER_RE = re.compile(r"[^\W\d_]")
+# SBAL-Z10.1: a time-shaped turn ("2:30", "2 pm", "दुई बजे") is a caller
+# changing the slot, not a failed phone/name attempt — never gate or count it.
+_TIME_SHAPED_RE = re.compile(
+    r"(?<!\d)\d{1,2}[:.]\d{2}(?!\d)|\b(?:a\.?m|p\.?m)\b\.?|\bbaje\b|बजे",
+    re.I,
+)
+
+
+def _kind_of(info: dict) -> str:
+    return "phone" if info.get("error") == "INVALID_PHONE" else "name"
+
+
+def _inbound_is_unusable_answer(info: dict, text: str) -> bool:
+    """True when the visitor's turn is shaped like an answer to the missing
+    detail but cannot satisfy it (digits that are not a plausible number for
+    a phone; no letters at all for a name). Deliberately narrow: anything
+    that merely might be a different request goes to the model, and the
+    post-hoc check on its reply counts a re-ask."""
+    text = (text or "").strip()
+    if not text:
+        return False
+    if _TIME_SHAPED_RE.search(text.translate(str.maketrans("०१२३४५६७८९", "0123456789"))):
+        return False
+    if info.get("error") == "INVALID_PHONE":
+        e164 = to_e164(text)
+        if e164 and phone_is_plausible(text, e164):
+            return False
+        ascii_text = text.translate(str.maketrans("०१२३४५६७८९", "0123456789"))
+        digits = sum(c.isdigit() for c in ascii_text)
+        words = len(re.findall(r"[^\W\d_]+", ascii_text))
+        return digits >= 3 and digits >= words
+    return not _LETTER_RE.search(text)
+
+
+def _log_booking_flow(site_id, session_id, state, ask_n, flow_turns, reason) -> None:
+    """SBAL-Z14 F18: one line for every ownership decision."""
+    logger.info(
+        "[CLINIC-AGENT] booking_flow site_id=%s session_id=%s state=%s ask_n=%s "
+        "flow_turns=%s reason=%s",
+        site_id, session_id, state, ask_n, flow_turns, reason,
+    )
+
+
+def _log_missing_ask(site_id, session_id, info, source, n, handoff) -> None:
+    logger.info(
+        "[CLINIC-AGENT] missing_details_ask site_id=%s session_id=%s kind=%s "
+        "source=%s ask_n=%d handoff=%s",
+        site_id, session_id, _kind_of(info), source, n, handoff,
+    )
 
 
 def _build_missing_details_prompt(info: dict, lang: str, attempt: int = 1, contact_phone: str | None = None) -> str:
@@ -1219,6 +1346,16 @@ class ClinicAgentService:
         """
         # `question` is later rebound to the booking read-back question below; the
         # confirm gate needs the visitor's ORIGINAL words.
+        # SBAL-Z10 F5: a spoken phone number reaches the model as digits, not
+        # words (the model's own words-to-digits step is where digits were
+        # lost). Narrow by construction: only a run that folds to a plausible
+        # 9-10 digit number changes; every other turn is untouched.
+        question, _phone_folded = fold_spoken_phone_in_text(question)
+        if _phone_folded:
+            logger.info(
+                "[CLINIC-AGENT] phone_words_folded site_id=%s session_id=%s",
+                site_id, session_id,
+            )
         user_message = question
         turn_start_ts = time.monotonic()
         logger.info(
@@ -1254,16 +1391,21 @@ class ClinicAgentService:
         # English (or a bare neutral reply like "12:30"), not anything the
         # visitor actually wrote — detecting language from it would flip a
         # Nepali conversation to English the moment a button is tapped.
-        # Voice is explicitly unchanged (it never sends synthetic text in
-        # the first place): no sticky-language read or write on that
-        # channel, so this cannot alter existing voice behaviour.
+        # Voice never sends synthetic text, so it skips that branch; since
+        # SBAL-Z13 F10 it does write sticky language and reads it for a
+        # single bare non-Devanagari token (see _is_single_latin_token).
         raw_detected_lang = detect_language(question)
+        sticky_lang = get_sticky_language(session_id)
         if channel != "voice" and _is_synthetic_or_neutral_text(question):
-            detected_lang = get_sticky_language(session_id) or raw_detected_lang
+            detected_lang = sticky_lang or raw_detected_lang
+        elif sticky_lang and _is_single_latin_token(question):
+            # SBAL-Z13 F10, every channel, no word list.
+            detected_lang = sticky_lang
         else:
             detected_lang = raw_detected_lang
-            if channel != "voice":
-                set_sticky_language(session_id, detected_lang)
+            # voice now records sticky too (Z13 F10) but, unlike other
+            # channels, still never reads it for synthetic text.
+            set_sticky_language(session_id, detected_lang)
         language_directive = _LANGUAGE_DIRECTIVES.get(detected_lang, "")
 
         # SBAL-Z3 B1: this turn names a time/date, or asks whether something
@@ -1466,10 +1608,9 @@ class ClinicAgentService:
             )
         elif knowledge_fast_path:
             prefetch_start = time.monotonic()
-            prefetch_result = await execute_clinic_tool(
+            prefetch_kwargs = dict(
                 tool_name="search_knowledge",
                 tool_args={"query": question},
-                db=db,
                 customer=customer,
                 config=config,
                 site_id=site_id,
@@ -1478,13 +1619,61 @@ class ClinicAgentService:
                 user_message=user_message,
                 trace_id=trace_id,
             )
+
+            async def _prefetch_on_own_session():
+                # SBAL-Z13 F7a: an abandoned (cancelled, not awaited) prefetch
+                # must never touch the request's AsyncSession, which the tool
+                # loop uses next ("concurrent operations are not permitted",
+                # pool poisoning). Voice gets its own short-lived session.
+                # Any failure means "fast path did not apply" (F8), never a
+                # failed turn.
+                try:
+                    async with async_session_maker() as prefetch_db:
+                        return await execute_clinic_tool(db=prefetch_db, **prefetch_kwargs)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "[CLINIC-AGENT] knowledge_prefetch_failed site_id=%s session_id=%s",
+                        site_id, session_id, exc_info=True,
+                    )
+                    return None
+
+            if channel == "voice":
+                prefetch_coro = _prefetch_on_own_session()
+            else:
+                prefetch_coro = execute_clinic_tool(db=db, **prefetch_kwargs)
+            prefetch_abandoned = False
+            if channel == "voice":
+                # SBAL-Z13 F7: bound the prefetch on voice only. asyncio.wait
+                # (not wait_for) so an abandoned task is cancelled without
+                # awaiting it — never cancel-and-wait.
+                prefetch_task = asyncio.ensure_future(prefetch_coro)
+                done, _pending = await asyncio.wait(
+                    {prefetch_task}, timeout=VOICE_KNOWLEDGE_PREFETCH_TIMEOUT_S
+                )
+                if done:
+                    prefetch_result = prefetch_task.result()
+                else:
+                    prefetch_abandoned = True
+                    prefetch_task.cancel()
+                    prefetch_result = None
+            else:
+                prefetch_result = await prefetch_coro
             prefetch_ms = (time.monotonic() - prefetch_start) * 1000
-            timing_tools.append(f"0:search_knowledge:{prefetch_ms:.0f}")
-            logger.info(
-                "[CLINIC-LATENCY] tool_call trace_id=%s site_id=%s session_id=%s "
-                "iteration=0 tool=search_knowledge latency_ms=%.0f",
-                trace_id, site_id, session_id, prefetch_ms,
-            )
+            if prefetch_abandoned:
+                logger.warning(
+                    "[CLINIC-AGENT] knowledge_prefetch_abandoned site_id=%s session_id=%s "
+                    "channel=%s elapsed_ms=%.0f",
+                    site_id, session_id, channel, prefetch_ms,
+                )
+            else:
+                timing_tools.append(f"0:search_knowledge:{prefetch_ms:.0f}")
+                logger.info(
+                    "[CLINIC-LATENCY] tool_call trace_id=%s site_id=%s session_id=%s "
+                    "iteration=0 tool=search_knowledge latency_ms=%.0f",
+                    trace_id, site_id, session_id, prefetch_ms,
+                )
             chunks = (prefetch_result or {}).get("chunks") or []
             for chunk_data in chunks:
                 allowed_phone_digits |= _extract_phone_digits(chunk_data.get("content", ""))
@@ -1498,19 +1687,23 @@ class ClinicAgentService:
                     "If it doesn't actually answer what they're asking (e.g. they want prices, "
                     "services, availability, or booking), use the correct tool instead.\n"
                 )
-            else:
-                knowledge_prefetch_line = (
-                    "\nKNOWLEDGE-THIS-TURN: search_knowledge was already tried for the "
-                    "visitor's question and found nothing. Say so honestly; do not call "
-                    "search_knowledge again this turn unless they ask something different.\n"
+                knowledge_tools_for_iteration_1 = [
+                    t for t in tools_for_turn if t["function"]["name"] != "search_knowledge"
+                ]
+                logger.info(
+                    "[CLINIC-AGENT] knowledge_fast_path_used site_id=%s session_id=%s chunks=%d",
+                    site_id, session_id, len(chunks),
                 )
-            knowledge_tools_for_iteration_1 = [
-                t for t in tools_for_turn if t["function"]["name"] != "search_knowledge"
-            ]
-            logger.info(
-                "[CLINIC-AGENT] knowledge_fast_path_used site_id=%s session_id=%s chunks=%d",
-                site_id, session_id, len(chunks),
-            )
+            else:
+                # SBAL-Z13 F8: zero chunks (or an abandoned prefetch) means "the
+                # fast path did not apply", never "the answer is we don't know".
+                # Inject nothing, keep the full tool set. A router that is
+                # unsure falls back to the full tool set, never to an apology.
+                logger.info(
+                    "[CLINIC-AGENT] knowledge_fast_path_skipped site_id=%s session_id=%s "
+                    "reason=%s",
+                    site_id, session_id, "abandoned" if prefetch_abandoned else "zero_chunks",
+                )
 
         system_prompt = CLINIC_SYSTEM_PROMPT.format(
             brand_name=brand_name,
@@ -1533,12 +1726,45 @@ class ClinicAgentService:
         # otherwise the sanitizer strips it right out of the booking read-back
         # ("Phone: 9841540343. Shall I book this?"), defeating the visitor's own
         # chance to catch a wrong number.
-        allowed_phone_digits |= _extract_phone_digits(question)
+        # SBAL-Z10.1: evaluate the unusable-answer gate BEFORE the turn is
+        # written to the store or folded into allowed digits — a gated turn
+        # ("2:30", "123") left in history gets misread later by the model
+        # (it named a patient "2:30"). The assistant reply is still stored.
+        outstanding_missing = get_missing_details(session_id)
+        turn_gated = bool(
+            outstanding_missing
+            and not awaiting_confirmation
+            and _inbound_is_unusable_answer(outstanding_missing, question)
+        )
+        # SBAL-Z14 F15/F16/F17: ownership state, decided before any model call.
+        handed_off = is_handed_off(session_id)
+        flow_turns = get_flow_turns(session_id) if mid_booking_flow else 0
+        budget_exhausted = bool(
+            mid_booking_flow
+            and not awaiting_confirmation
+            and flow_turns >= BOOKING_FLOW_MAX_TURNS
+        )
+        # SBAL-Z14 F16a: after a handoff only a structurally-booking turn is
+        # ours (turn_gated above, or a booking tool failing in the tool path —
+        # both acknowledged, never re-asked). A text-only turn is the model's
+        # again, so a post-handoff FAQ is answered rather than muted.
+        own_active = bool(
+            outstanding_missing and not handed_off and not turn_gated and not awaiting_confirmation
+        )
+        if handed_off:
+            system_prompt += (
+                "\nBOOKING-HANDED-OFF: The caller has already been given the clinic's contact "
+                "details for this booking. Do not ask for their name or phone again; answer "
+                "any other question normally.\n"
+            )
+        if not turn_gated:
+            allowed_phone_digits |= _extract_phone_digits(question)
         for m in history:
             if m.get("role") == "user":
                 allowed_phone_digits |= _extract_phone_digits(m.get("content") or "")
 
-        self.conversation_store.add_message(session_id, "user", question)
+        if not turn_gated:
+            self.conversation_store.add_message(session_id, "user", question)
 
         messages = [{"role": "system", "content": system_prompt}]
         messages.extend(history[-10:])
@@ -1546,7 +1772,54 @@ class ClinicAgentService:
 
         full_answer = ""
         iteration = 0
-        if turn_services_shortcut_caption:
+        # SBAL-Z10 F4: the visitor's turn looks like an answer to the missing
+        # detail but cannot satisfy it — count the ask HERE (no model, no
+        # tool call needed) and answer deterministically.
+        if turn_gated and handed_off:
+            # SBAL-Z14 F16: terminal — acknowledge, never ask again.
+            _log_booking_flow(site_id, session_id, "handed_off", None, flow_turns, "gate_after_handoff")
+            full_answer = _HANDED_OFF_ACK_BY_LANG.get(detected_lang, _HANDED_OFF_ACK_BY_LANG["en"])
+            yield {"type": "token", "data": full_answer}
+            iteration = MAX_TOOL_ITERATIONS
+        elif turn_gated:
+            gate_n = bump_missing_asks(session_id, repeat=True, kind=_kind_of(outstanding_missing))
+            _log_missing_ask(site_id, session_id, outstanding_missing, "gate", gate_n, gate_n >= HANDOFF_AT_ASK)
+            full_answer = sanitize_phone_numbers(
+                _build_missing_details_prompt(
+                    outstanding_missing, detected_lang, attempt=gate_n,
+                    contact_phone=config.contact_phone if config else None,
+                ),
+                allowed_phone_digits,
+            )
+            if gate_n >= HANDOFF_AT_ASK:
+                mark_handed_off(session_id)
+                _log_booking_flow(site_id, session_id, "handed_off", gate_n, flow_turns, "ask_budget")
+            yield {"type": "token", "data": full_answer}
+            iteration = MAX_TOOL_ITERATIONS
+        elif budget_exhausted:
+            # SBAL-Z14 F17: the backstop. Mid-booking for BOOKING_FLOW_MAX_TURNS
+            # STUCK turns — hand off, whatever the reason the flow is stuck.
+            # Already handed off (post-handoff prose re-asks reach here too, the
+            # model being free to speak again): acknowledge, never re-announce.
+            # The count restarts either way, so a caller is muted for one turn
+            # per BOOKING_FLOW_MAX_TURNS stuck turns, never for the rest of the call.
+            if handed_off:
+                _log_booking_flow(site_id, session_id, "handed_off", None, flow_turns, "budget_after_handoff")
+                full_answer = _HANDED_OFF_ACK_BY_LANG.get(detected_lang, _HANDED_OFF_ACK_BY_LANG["en"])
+            else:
+                mark_handed_off(session_id)
+                _log_booking_flow(site_id, session_id, "budget_exhausted", None, flow_turns, "flow_turn_budget")
+                full_answer = sanitize_phone_numbers(
+                    _build_missing_details_prompt(
+                        {}, detected_lang, attempt=HANDOFF_AT_ASK,
+                        contact_phone=config.contact_phone if config else None,
+                    ),
+                    allowed_phone_digits,
+                )
+            reset_flow_turns(session_id)
+            yield {"type": "token", "data": full_answer}
+            iteration = MAX_TOOL_ITERATIONS
+        elif turn_services_shortcut_caption:
             # SBAL-Z6: the service_details_match prefetch above already
             # resolved a multi-service match before the tool loop even
             # starts — same code-built-answer shortcut as
@@ -1559,6 +1832,9 @@ class ClinicAgentService:
         # for the MUST A read-back template) and whether a confirm_booking
         # actually created a booking. See the check right after the tool
         # loop below.
+        # SBAL-Z14 F15: structural progress signal. A prefetch that already ran
+        # a tool this turn counts (timing_tools is appended to by it).
+        turn_tool_called = bool(timing_tools)
         turn_prepared_pending: dict | None = None
         turn_booking_confirmed = False
         turn_confirmed: tuple[dict, str] | None = None
@@ -1745,6 +2021,7 @@ class ClinicAgentService:
                 # whitespace so the next chunk's leading whitespace can be dropped
                 # when it would otherwise double up.
                 stream_ends_with_space = False
+                voice_md = _VoiceMarkdownStripper() if is_voice else None
 
                 try:
                     response = await self.client.chat.completions.create(
@@ -1785,11 +2062,16 @@ class ClinicAgentService:
                             # not-yet-inspected tail is delayed, not the whole answer.
                             current_text += delta.content
                             boundary = _safe_flush_index(current_text, HOLD_BACK_TOKENS)
-                            if boundary > flushed_len:
+                            # SBAL-Z14 F15: inside the ownership window nothing the
+                            # model writes is spoken until we know whether it called
+                            # a tool (progress) or only talked (discarded).
+                            if boundary > flushed_len and not (own_active and not turn_tool_called):
                                 pending = current_text[flushed_len:boundary]
                                 sanitized_chunk = _fix_catalog_translit(sanitize_phone_numbers(
                                     pending, allowed_phone_digits, is_final=False
                                 ))
+                                if voice_md is not None:
+                                    sanitized_chunk = voice_md.feed(sanitized_chunk)
                                 if stream_ends_with_space and sanitized_chunk[:1] in (" ", "\t"):
                                     sanitized_chunk = sanitized_chunk.lstrip(" \t")
                                 if sanitized_chunk:
@@ -1865,6 +2147,35 @@ class ClinicAgentService:
                 attempt_model,
             )
 
+            if (
+                own_active
+                and not turn_tool_called
+                and not tool_calls_data
+                and finish_reason != "voice_llm_failure"
+            ):
+                # SBAL-Z14 F15: text only, no tool call, while a detail is
+                # outstanding (never after a handoff — F16a). Discard the model's text.
+                # We author this turn.
+                owned_info = outstanding_missing
+                owned_n = bump_missing_asks(session_id, repeat=True, kind=_kind_of(owned_info))
+                owned_handoff = owned_n >= HANDOFF_AT_ASK
+                _log_missing_ask(site_id, session_id, owned_info, "owned", owned_n, owned_handoff)
+                _log_booking_flow(
+                    site_id, session_id, "handed_off" if owned_handoff else "owned",
+                    owned_n, flow_turns, "no_tool_call",
+                )
+                if owned_handoff:
+                    mark_handed_off(session_id)
+                full_answer = sanitize_phone_numbers(
+                    _build_missing_details_prompt(
+                        owned_info, detected_lang, attempt=owned_n,
+                        contact_phone=config.contact_phone if config else None,
+                    ),
+                    allowed_phone_digits,
+                )
+                yield {"type": "token", "data": full_answer}
+                break
+
             if current_text and not tool_calls_data:
                 if finish_length:
                     logger.warning(
@@ -1884,6 +2195,8 @@ class ClinicAgentService:
                         "[CLINIC-AGENT] phone_sanitized site_id=%s session_id=%s",
                         site_id, session_id,
                     )
+                if is_voice:
+                    full_answer = strip_markdown_for_voice(full_answer)
 
                 # Escalation-only language safety net (CLINIC-ESCALATION-LANGUAGE-
                 # BRIEF approach B). Approach A (the per-turn directive above) is a
@@ -1945,13 +2258,20 @@ class ClinicAgentService:
                 remainder = _fix_catalog_translit(sanitize_phone_numbers(
                     current_text[flushed_len:], allowed_phone_digits, is_final=False
                 ))
+                if voice_md is not None:
+                    remainder = voice_md.feed(remainder)
                 if stream_ends_with_space and remainder[:1] in (" ", "\t"):
                     remainder = remainder.lstrip(" \t")
                 if remainder:
                     yield {"type": "token", "data": remainder}
+
                 break
 
             if tool_calls_data:
+                # SBAL-Z14 F15: a tool call is progress — from here the turn is
+                # the model's and streams normally; nothing is counted.
+                turn_tool_called = True
+                reset_flow_turns(session_id)
                 tool_calls_list = []
                 for idx in sorted(tool_calls_data.keys()):
                     tc = tool_calls_data[idx]
@@ -2277,7 +2597,21 @@ class ClinicAgentService:
                         (err == "INVALID_PHONE" and bool(str(turn_missing_details.get("phone_given") or "").strip()))
                         or (err == "INVALID_NAME" and turn_missing_details.get("name_given"))
                     )
-                    missing_ask_n = bump_missing_asks(session_id, repeat=bool(repeat))
+                    if is_handed_off(session_id):
+                        # SBAL-Z14 F16: terminal — a tool-path failure after the
+                        # handoff is acknowledged, never re-asked.
+                        _log_booking_flow(site_id, session_id, "handed_off", None, flow_turns, "tool_after_handoff")
+                        full_answer = _HANDED_OFF_ACK_BY_LANG.get(detected_lang, _HANDED_OFF_ACK_BY_LANG["en"])
+                        yield {"type": "token", "data": full_answer}
+                        break
+                    missing_ask_n = bump_missing_asks(
+                        session_id, repeat=bool(repeat), kind=_kind_of(turn_missing_details)
+                    )
+                    _log_missing_ask(site_id, session_id, turn_missing_details, "tool", missing_ask_n, missing_ask_n >= HANDOFF_AT_ASK)
+                    set_missing_details(session_id, turn_missing_details)
+                    if missing_ask_n >= HANDOFF_AT_ASK:
+                        mark_handed_off(session_id)
+                        _log_booking_flow(site_id, session_id, "handed_off", missing_ask_n, flow_turns, "ask_budget")
                     full_answer = sanitize_phone_numbers(
                         _build_missing_details_prompt(
                             turn_missing_details, detected_lang,
@@ -2324,6 +2658,12 @@ class ClinicAgentService:
 
         if full_answer:
             self.conversation_store.add_message(session_id, "assistant", full_answer)
+
+        # SBAL-Z14 F17: count STUCK turns only. A turn that called a tool
+        # reset the count above; a mid-booking turn with no tool call (and not
+        # the budget handoff itself) is one more stuck turn.
+        if mid_booking_flow and not turn_tool_called and not budget_exhausted:
+            bump_flow_turns(session_id)
 
         # ZUNKIREE-EMIT-USAGE-BRIEF: one usage event per turn, after done's
         # content is decided but emitted before it on the wire (order doesn't

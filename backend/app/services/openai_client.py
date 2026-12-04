@@ -47,9 +47,14 @@ already lets propagate up to its own exception handling (e.g. the
 default-RAG stream's outer `except Exception` in `api/query.py`, which
 turns it into a clean SSE `error` event).
 """
+import logging
+
+import httpx
 from openai import AsyncOpenAI
 
 from app.config import get_settings
+
+logger = logging.getLogger("zunkiree.openai_client")
 
 EMBEDDING_TIMEOUT_SECONDS = 8.0
 EMBEDDING_MAX_RETRIES = 1
@@ -67,13 +72,42 @@ _PROFILES = {
 }
 
 
-def get_openai_client(kind: str = "chat", api_key: str | None = None) -> AsyncOpenAI:
+# Keep connections to OpenAI open for two minutes between requests. httpx's own default drops an idle connection after 5 seconds, so a
+# chat visitor typing for 10 s paid a fresh TLS handshake on every call. The SDK's other defaults are kept (redirects, pool size).
+KEEPALIVE_EXPIRY_SECONDS = 120.0
+MAX_CONNECTIONS = 100
+MAX_KEEPALIVE_CONNECTIONS = 20
+
+
+def _http_client(timeout: float, key_profile_site: str | None = None) -> httpx.AsyncClient:
+    hooks = {}
+    if key_profile_site:
+        site = key_profile_site
+
+        async def _log_failed_status(response: httpx.Response) -> None:
+            # A tenant's own OpenAI key failing (429 budget, 401...) must be visible, and must NOT fall back to the global key.
+            if response.status_code >= 400:
+                logger.warning("openai_key_profile=education site=%s status=%s", site, response.status_code)
+
+        hooks = {"response": [_log_failed_status]}
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout, connect=5.0),
+        limits=httpx.Limits(max_connections=MAX_CONNECTIONS, max_keepalive_connections=MAX_KEEPALIVE_CONNECTIONS,
+                            keepalive_expiry=KEEPALIVE_EXPIRY_SECONDS),
+        follow_redirects=True,
+        event_hooks=hooks,
+    )
+
+
+def get_openai_client(kind: str = "chat", api_key: str | None = None, *, key_profile_site: str | None = None) -> AsyncOpenAI:
     """Build a bounded AsyncOpenAI client.
 
     Args:
         kind: "embeddings", "chat" (default), "chat_retry", or "background".
             Picks the timeout/retry profile.
         api_key: Overrides `settings.openai_api_key` (e.g. a per-tenant key).
+        key_profile_site: Set only for a site on its own key: a non-2xx OpenAI answer logs
+            `openai_key_profile=education site=<id> status=<code>` (never the key).
     """
     if kind not in _PROFILES:
         raise ValueError(
@@ -82,4 +116,4 @@ def get_openai_client(kind: str = "chat", api_key: str | None = None) -> AsyncOp
     settings = get_settings()
     key = api_key or settings.openai_api_key
     timeout, max_retries = _PROFILES[kind]
-    return AsyncOpenAI(api_key=key, timeout=timeout, max_retries=max_retries)
+    return AsyncOpenAI(api_key=key, timeout=timeout, max_retries=max_retries, http_client=_http_client(timeout, key_profile_site))

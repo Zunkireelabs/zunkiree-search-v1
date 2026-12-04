@@ -117,7 +117,7 @@ class ProfileBuilderService:
                 return profile
 
             # Phase 2: LLM Extraction
-            extraction, tokens_used = await self._extract_profile(sampled_content)
+            extraction, tokens_used = await self._extract_profile(sampled_content, site_id)
 
             # Phase 3: Assembly + Auto-Config + FAQ Ingestion
             await self._assemble_profile(db, profile, extraction, tokens_used)
@@ -212,12 +212,14 @@ class ProfileBuilderService:
     # Phase 2: LLM Extraction
     # =========================================================================
 
-    async def _extract_profile(self, content: str) -> tuple[dict, int]:
+    async def _extract_profile(self, content: str, site_id: str | None = None) -> tuple[dict, int]:
         """
         Single LLM call to extract structured business profile.
         Returns (extraction_dict, tokens_used).
         """
-        response = await self.client.chat.completions.create(
+        from app.services.openai_keys import get_site_client
+        client = get_site_client("background", site_id, self.client)   # a site on its own OpenAI key uses it; others keep the global key
+        response = await client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[
                 {"role": "system", "content": EXTRACTION_PROMPT},

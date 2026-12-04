@@ -3,6 +3,7 @@ import logging
 from abc import ABC, abstractmethod
 from app.config import get_settings
 from app.services.openai_client import get_openai_client
+from app.services.openai_keys import openai_key_for_site
 from app.utils.chunking import count_tokens
 
 logger = logging.getLogger("zunkiree.llm.service")
@@ -135,8 +136,8 @@ class BaseLLMProvider(ABC):
 class OpenAIProvider(BaseLLMProvider):
     """OpenAI GPT provider implementation."""
 
-    def __init__(self, api_key: str, model: str):
-        self.client = get_openai_client("chat", api_key=api_key)
+    def __init__(self, api_key: str, model: str, site_id: str | None = None):
+        self.client = get_openai_client("chat", api_key=api_key, key_profile_site=site_id) if site_id else get_openai_client("chat", api_key=api_key)
         self.model = model
 
     async def generate(
@@ -560,17 +561,29 @@ class LLMService:
 _llm_services: dict[str, LLMService] = {}
 
 
-def get_llm_service(model_tier: str = "default") -> LLMService:
+# LLM services for sites on their own OpenAI key, one per (tier, site). Never used for a site on the global key.
+_site_llm_services: dict[tuple[str, str], LLMService] = {}
+
+
+def get_llm_service(model_tier: str = "default", site_id: str | None = None) -> LLMService:
     """
     Factory function to get LLM service instance.
 
     Args:
         model_tier: "default" for gpt-4o-mini, "premium" for gpt-4o
+        site_id: set only for a site that may use its own OpenAI key (openai_keys.py); other sites get the shared global-key service.
 
     Returns:
         LLMService instance configured with appropriate provider
     """
     global _llm_services
+
+    site_key = openai_key_for_site(site_id)
+    if site_key:
+        if (model_tier, site_id) not in _site_llm_services:
+            model = settings.llm_model_premium if model_tier == "premium" else settings.llm_model
+            _site_llm_services[(model_tier, site_id)] = LLMService(OpenAIProvider(api_key=site_key, model=model, site_id=site_id))
+        return _site_llm_services[(model_tier, site_id)]
 
     if model_tier not in _llm_services:
         # Select model based on tier
