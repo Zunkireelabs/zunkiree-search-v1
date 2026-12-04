@@ -50,6 +50,7 @@ from app.services.education_tools import EDUCATION_TOOLS, ToolOutcome, execute_e
 from app.services.education_ui_registry import TOOL_TO_INTENT, country_goal, asks_who_you_are, detect_intent, journey_intent, next_card
 from app.services.language_detection import detect_language
 from app.services.openai_client import get_openai_client
+from app.services.openai_keys import get_site_client, log_key_profile, openai_key_for_site
 from app.services.query import get_query_service
 
 logger = logging.getLogger("zunkiree.education_agent")
@@ -213,6 +214,12 @@ class EducationAgentService:
         - {"type": "done", "answer": "...", "suggestions": [], "sources": []}
         """
         deadline = time.perf_counter() + settings.education_turn_budget_s   # the turn emits "done" by then, with the best text it has
+        # Which OpenAI key serves this turn (a site on its own key, e.g. Admizz, or the global one). Decided once; EVERY call below uses
+        # `client` / `key_site` (answer, understanding, shape, blocks, general reply, retrieval embeddings, rerank). There is no
+        # fallback to the global key: if the site's own key fails, the turn fails the normal way.
+        client = get_site_client("chat_retry", site_id, self.client)
+        key_site = site_id if openai_key_for_site(site_id) else None
+        log_key_profile(site_id)
         catalog = get_catalog(site_id)
         memory = self.memory_for(db)
         profile = await memory.load_profile(customer_id, session_id)
@@ -239,7 +246,7 @@ class EducationAgentService:
         followup = resolve_country_switch(question, profile, catalog) if block_action is None else None   # "what about Canada?": decided by the card on screen, no AI needed
         understanding, min_confidence = None, settings.education_understanding_min_confidence
         if block_action is None and followup is None and settings.education_ai_understanding:
-            understanding = await understand(self.client, self.model, question, catalog=catalog, profile=profile)
+            understanding = await understand(client, self.model, question, catalog=catalog, profile=profile)
         ai_choice = decide_understanding(understanding, min_confidence)
 
         changed = apply_block_action(profile, block_action)
@@ -356,7 +363,7 @@ class EducationAgentService:
         elif intent is None and (block_action is None or shape_request):
             query_text = shape_request["query"] if shape_request else question
             shape_started = time.perf_counter()
-            shape = shape_request["shape"] if shape_request else await classify_shape(self.client, self.model, question)
+            shape = shape_request["shape"] if shape_request else await classify_shape(client, self.model, question)
             record_step("shape", (time.perf_counter() - shape_started) * 1000)
             if shape:
                 # Tell the widget what's coming so it can show a matching skeleton instead of a frozen screen.
@@ -364,7 +371,7 @@ class EducationAgentService:
 
             retrieval = await self.query_service._retrieve_and_rank(
                 db=db, customer=customer, config=config, site_id=site_id, question=query_text,
-                skip_rerank=(channel == "voice"),
+                skip_rerank=(channel == "voice"), key_site_id=key_site,
             )
             chunks = retrieval.get("chunks_for_llm") or []
             context = _format_context(chunks)
@@ -375,7 +382,7 @@ class EducationAgentService:
             # Open question -> interactive component built from that knowledge-base text, by the answer's shape.
             if shape:
                 block_started = time.perf_counter()
-                block = await kb_block(self.client, self.model, profile, shape, query_text, chunks)
+                block = await kb_block(client, self.model, profile, shape, query_text, chunks)
                 record_step("kb_block", (time.perf_counter() - block_started) * 1000)
                 if block:
                     shown.append(block)
@@ -462,7 +469,7 @@ class EducationAgentService:
                 budget_hit = True
                 break
             try:
-                response = await asyncio.wait_for(self.client.chat.completions.create(
+                response = await asyncio.wait_for(client.chat.completions.create(
                     model=self.model, messages=messages, max_tokens=(350 if kb_list_shape else 200), temperature=0.2, stream=True, **kwargs,
                 ), timeout=deadline - llm_started)
             except asyncio.TimeoutError:
@@ -624,7 +631,7 @@ class EducationAgentService:
 
         if general_pending:
             result = await general_reply(
-                self.client, self.model, question=question, chunks=chunks, catalog=catalog, brand_name=brand_name,
+                client, self.model, question=question, chunks=chunks, catalog=catalog, brand_name=brand_name,
                 topic=general_topic, site_id=site_id,
                 docs=build_support(chunks, catalog, profile, [b.fallback_text for b in shown], question))
             general_basis = result.basis

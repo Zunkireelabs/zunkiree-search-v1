@@ -22,6 +22,12 @@ class IngestionService:
         self.embedding_service = get_background_embedding_service()
         self.vector_store = get_vector_store_service()
 
+    def _embedder(self, site_id: str):
+        """The embedding service for this site: the shared global-key one, or one on the site's own OpenAI key (openai_keys.py).
+        Same model either way, so stored vectors match the query embeddings."""
+        from app.services.openai_keys import openai_key_for_site
+        return get_background_embedding_service(site_id) if openai_key_for_site(site_id) else self.embedding_service
+
     async def _scrape_and_store_products(
         self,
         db: AsyncSession,
@@ -98,7 +104,7 @@ class IngestionService:
 
             # Embed product for vector search
             embedding_text = product_data.embedding_text()
-            embeddings = await self.embedding_service.create_embeddings([embedding_text])
+            embeddings = await self._embedder(site_id).create_embeddings([embedding_text])
             if embeddings:
                 vector_id = f"product_{product_id}"
                 await self.vector_store.upsert_vectors(
@@ -541,7 +547,7 @@ class IngestionService:
         all_embeddings = []
         for i in range(0, len(texts), batch_size):
             batch = texts[i:i + batch_size]
-            embeddings = await self.embedding_service.create_embeddings(batch)
+            embeddings = await self._embedder(site_id).create_embeddings(batch)
             all_embeddings.extend(embeddings)
 
         # Prepare vectors for Pinecone

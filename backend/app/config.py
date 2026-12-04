@@ -9,6 +9,11 @@ class Settings(BaseSettings):
 
     # OpenAI
     openai_api_key: str
+    # Optional second key for chosen education tenants (e.g. Admizz, which has its own OpenAI budget). Every other tenant keeps
+    # openai_api_key. A site uses this key only when it is listed in education_openai_key_sites AND the key is set; either one empty
+    # means the global key (today's behaviour). See app/services/openai_keys.py.
+    education_openai_api_key: str = ""
+    education_openai_key_sites: str = ""  # comma-separated site ids, e.g. "admizz-test,admizz"
 
     # Pinecone
     pinecone_api_key: str
