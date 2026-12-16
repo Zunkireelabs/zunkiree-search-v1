@@ -6,7 +6,9 @@ import time
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -213,6 +215,11 @@ async def autocomplete(
     return {"suggestions": suggestions[:5]}
 
 
+class HistoryItem(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=1000)
+
+
 class QueryRequest(BaseModel):
     site_id: str = Field(..., description="Customer site identifier")
     question: str = Field(..., max_length=500, description="User question")
@@ -225,7 +232,7 @@ class QueryRequest(BaseModel):
     )
     channel: str | None = Field(
         None,
-        pattern="^(chat|voice|instagram|text|edgex_rich)$",
+        pattern="^(chat|voice|instagram|text|edgex_rich|whatsapp)$",
         description="Response channel: 'chat' (default), 'voice', 'instagram' or 'text' (plain text only, for a server caller such as EdgeX), 'edgex_rich' (EdgeX server caller that draws the cards itself: ui_block events + text-only answer + needs_human signal) — selects a response-shape profile",
     )
     # P4 (Orca A2): tenant context from the gateway. All optional; absent = today's behaviour.
@@ -233,6 +240,13 @@ class QueryRequest(BaseModel):
     closed_reason: str | None = Field(None, description="closed_date | closed_weekday | outside_handoff_hours | null")
     spoken_brand_name: str | None = Field(None, description="Brand name as it should be spoken (voice)")
     handoff_target: str | None = Field(None, description="Where a handoff goes; empty/null = no handoff available")
+    history: list[HistoryItem] | None = Field(None, max_length=6, description="channel 'whatsapp' only: the last messages of the chat, oldest first")
+
+    @model_validator(mode="after")
+    def _history_is_for_whatsapp(self):
+        if self.history is not None and self.channel != "whatsapp":
+            raise ValueError("history is accepted only with channel 'whatsapp'")
+        return self
 
 
 class SourceInfo(BaseModel):
@@ -281,6 +295,12 @@ async def submit_query(
         raise HTTPException(
             status_code=503,
             detail={"code": "SERVICE_BUSY", "message": "Service is busy, please retry shortly", "retry_after_seconds": 2},
+        )
+
+    if query.channel == "whatsapp":
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "CHANNEL_NOT_ENABLED", "message": "This channel is not enabled for this site"},
         )
 
     if customer.website_type == "education":
@@ -592,6 +612,11 @@ async def submit_query_stream(
             status_code=503,
             detail={"code": "SERVICE_BUSY", "message": "Service is busy, please retry shortly", "retry_after_seconds": 2},
         )
+
+    if query.channel == "whatsapp":
+        # Its own path, before anything below can log, store or answer (app/services/education_whatsapp.py).
+        from app.services import education_whatsapp
+        return await education_whatsapp.handle(request, db, query, customer, config, query_service)
 
     brand_name = config.brand_name if config else customer.name
 

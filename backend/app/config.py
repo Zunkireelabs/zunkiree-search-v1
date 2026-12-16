@@ -194,6 +194,9 @@ class Settings(BaseSettings):
     # Shared secret EdgeX sends as X-EdgeX-Key when it calls /query/stream for an education tenant (website-chat AI replies).
     # Unset = the header is ignored and the endpoint behaves exactly as before.
     edgex_server_key: str = ""
+    # Sites whose /query/stream accepts channel "whatsapp" (safe answers from the site's own pages; education_whatsapp.py),
+    # comma-separated site ids. Empty (default) = off everywhere.
+    education_whatsapp_sites: str = ""
 
     # Meta Messaging / Chatbot
     meta_app_id: str = ""
