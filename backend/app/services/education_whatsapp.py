@@ -382,29 +382,37 @@ def _cells_to_rows(lines: list[str]) -> list[str]:
 
 
 def _fact_rows(lines: list[str]) -> dict[int, tuple]:
-    """line index -> (title, header or None) for the rows of a table or stat box. A row is a bare line with a range, a decimal, a
-    percentage or "3+" in it, under a title. A row of a table whose header we cannot see (two separate figures in one line, no " | ")
-    is left out: its columns could be read the wrong way round."""
+    """line index -> (title, header or None) for the rows of a table or stat box, one block at a time. A block is: a title (a bare,
+    heading-like line with no figure), then optionally a header row (cells joined with " | "), then at least two rows directly under
+    it. A row is a bare line with a real figure in it. The title must start the run of bare lines or come right after a row of an
+    earlier block, so a heading that sits between two blocks never becomes the title of the wrong one; a line without a figure in
+    the middle of the rows ends the block. No title, no facts. A row with two separate figures in one line and no " | " is left
+    out: its columns could be read the wrong way round."""
+    def is_row(k: int) -> bool:
+        line = lines[k]
+        return (_plain_short(line) and _value_like(line) and len(_plain(line).split()) >= 3
+                and (" | " in line or len(_VALUE.findall(re.sub(r"\([^)]*\)", "", line))) <= 1))
+
     found: dict[int, tuple] = {}
-    i = 0
-    while i < len(lines):
-        if not _plain_short(lines[i]):
-            i += 1
+    for k in range(len(lines)):
+        if k in found or not (_plain_short(lines[k]) and _looks_like_a_heading(lines[k]) and not _value_like(lines[k])):
             continue
-        j = i
-        while j < len(lines) and _plain_short(lines[j]):
-            j += 1
-        run = range(i, j)
-        rows = [k for k in run if _value_like(lines[k]) and len(_plain(lines[k]).split()) >= 3
-                and (" | " in lines[k] or len(_VALUE.findall(re.sub(r"\([^)]*\)", "", lines[k]))) <= 1)]
-        if len(rows) >= 2 and rows[0] > i:
-            first = rows[0]
-            header = lines[first - 1] if " | " in lines[first - 1] and not _value_like(lines[first - 1]) else None
-            tk = first - 2 if header else first - 1
-            if tk >= i and _looks_like_a_heading(lines[tk]) and not _value_like(lines[tk]):
-                found.update({k: (lines[tk], header) for k in rows})
-        i = j
+        if k > 0 and _plain_short(lines[k - 1]) and (k - 1) not in found:
+            continue                                    # something bare and not a row stands above it: not the start of a block
+        h = k + 1
+        header = None
+        if h < len(lines) and " | " in lines[h] and _plain_short(lines[h]) and not _value_like(lines[h]):
+            header, h = lines[h], h + 1
+        rows = []
+        while h + len(rows) < len(lines) and is_row(h + len(rows)):
+            rows.append(h + len(rows))
+        if len(rows) >= 2:
+            found.update({r: (lines[k], header) for r in rows})
     return found
+
+
+# a phone number, an email or a web address: a footer or contact block, not a list that answers anything
+_CONTACT = re.compile(r"@|https?:|www\.|\.(?:com|org|net|edu|np)\b|\+?\d[\d\s()-]{6,}\d", re.I)
 
 
 def _plain_lists(lines: list[str], claimed: set[int]) -> set[int]:
@@ -419,7 +427,7 @@ def _plain_lists(lines: list[str], claimed: set[int]) -> set[int]:
         j = i
         while j < len(lines) and j not in claimed and _plain_short(lines[j]) and _looks_like_a_heading(lines[j]):
             j += 1
-        if j - i >= 3:
+        if j - i >= 3 and not any(_CONTACT.search(x) for x in lines[i:j]):
             out.update(range(i, j))
         i = j
     return out
@@ -439,16 +447,21 @@ def _calls_to_action(lines: list[str], claimed: set[int]) -> set[int]:
     return out
 
 
-def _unglue(piece: str) -> list[str]:
+def _is_place(word: str) -> bool:
+    return any(word.casefold() == w for words in _MORE_COUNTRIES.values() for w in words)
+
+
+def _unglue(piece: str, lower_words: frozenset = frozenset()) -> list[str]:
     """"Always check the university's Nepal page Entry requirements can change each year." is a heading and a sentence the page
     showed in two boxes and we received on one line. Cut only where a capitalised ordinary word follows a lower-case one, the head
-    is 3 to 8 words that do not end in a function word, and what is left is a whole sentence. Doubt means no cut."""
+    is 3 to 8 words that do not end in a function word, and what is left is a whole sentence. The capitalised word must be an ordinary
+    word: the page also writes it in lower case somewhere ("entry"); a place or a name ("Canada", "London") never is. Doubt means no cut."""
     words = piece.split()
     for k in range(3, min(9, len(words) - 4)):
         prev, word, after = words[k - 1], words[k], words[k + 1]
         head = " ".join(words[:k])
         if (re.fullmatch(r"[a-z’']+", prev) and re.fullmatch(r"[A-Z][a-z]{2,}", word) and re.fullmatch(r"[a-z’']+", after)
-                and word.casefold() not in _NAMES and prev.casefold() not in _FUNCTION_ENDINGS
+                and word.casefold() not in _NAMES and word.casefold() in lower_words and not _is_place(word) and prev.casefold() not in _FUNCTION_ENDINGS
                 and not re.search(r"[,;:.!?—–()]", head) and sum(c.isalpha() for c in words[0]) > 0 and words[0][0].isupper()):
             rest = " ".join(words[k:])
             if _ends_properly(rest):
@@ -467,10 +480,11 @@ def split_units(text: Text) -> list[Unit]:
         else:
             lines.append(line)
 
+    lower_words = frozenset(w for w in re.findall(r"[^\W\d_]+", text.content) if w.islower())
     lines = _cells_to_rows(lines)
     facts = _fact_rows(lines)
-    claimed = {k for k, (title, _header) in facts.items() for k in range(k, k + 1)}
-    for k in list(facts):                      # the whole run of a table or box, so nothing in it is taken for a list
+    claimed: set[int] = set()
+    for k in facts:                            # the whole run around a table or box, so nothing in it is taken for a list
         a = k
         while a > 0 and _plain_short(lines[a - 1]):
             a -= 1
@@ -526,7 +540,7 @@ def split_units(text: Text) -> list[Unit]:
             units.append(Unit(line, "item", heading, para))
             continue
         in_list = False
-        for piece in (p for raw_piece in _split_line(line) for p in _unglue(raw_piece)):
+        for piece in (p for raw_piece in _split_line(line) for p in _unglue(raw_piece, lower_words)):
             if _FOOTER.match(piece):
                 heading = ""
                 units.append(Unit(piece, "line", heading, para))

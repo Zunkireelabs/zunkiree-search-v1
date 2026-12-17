@@ -15,6 +15,7 @@ PAGE = """Quick Answer
 The post says each UK university converts Nepali results into its own scale, so requirements differ. Indicative entry after +2 is often 2.4-2.8 GPA at many universities and 3.2+ for competitive courses, and after a bachelor's it is often 50-60%+ for a Master's, with typical English at IELTS 6.0-6.5. A foundation year is an option if grades or subjects fall short.
 Introduction
 GPA Required to Study in the UK from Nepal (2027) | Admizz Education
+
 📊 UK Entry Requirements — Indicative
 Bachelor's (After +2)
 Often 2.4–2.8 GPA at Many Universities
@@ -83,7 +84,9 @@ November 2026
 . Rules change, so confirm on the official site before you apply.
 """
 # the same stat box with each row on one line, as a page built from <span>s is stored
-JOINED_BOX = PAGE.replace("Bachelor's (After +2)\nOften", "Bachelor's (After +2) Often").replace("Typical English\nIELTS", "Typical English IELTS")
+JOINED_BOX = PAGE
+for _label in ("Bachelor's (After +2)", "Competitive Courses", "Master's (After Bachelor's)", "Typical English"):
+    JOINED_BOX = JOINED_BOX.replace(f"{_label}\n", f"{_label} ", 1)
 QUESTION = "What are the requirements to study in the UK?"
 
 
@@ -265,8 +268,8 @@ def test_E_a_fact_about_another_country_is_refused_like_a_sentence():
 
 
 def test_E_a_fact_under_an_old_year_title_is_refused():
-    content = "Overview\n📊 Entry Requirements in 2019\nTypical English | IELTS 6.0–6.5 (Varies)\nAverage marks | About 50–60%\nThe end of the page is here."
-    assert verdict("1.3", content=content, question="Entry requirements?").why == "old_year"
+    content = "A sentence comes first on this page.\n📊 Entry Requirements in 2019\nTypical English | IELTS 6.0–6.5 (Varies)\nAverage marks | About 50–60%\nThe end of the page is here."
+    assert verdict("1.4", content=content, question="Entry requirements?").why == "old_year"
 
 
 # --- the question that went wrong ------------------------------------------------------------------------------------------
@@ -306,3 +309,56 @@ def test_the_model_is_shown_the_facts_with_their_title_and_the_list_with_its_hea
     assert f"{BOX}\nTypical English | IELTS 6.0–6.5 (Varies)" in shown
     assert f"{TABLE}\n{HEADER}\nHighly competitive | 3.6+ GPA (80%+) | 65–70%+" in shown
     assert "Beyond GPA — What Else Counts\nEnglish test or accepted alternative\nPersonal statement or SOP that matches your course\nAcademic references and CV (Master's)\nClear explanation of any study gap\nPassport and complete transcripts" in shown
+
+
+# --- review round 1 ------------------------------------------------------------------------------------------------------
+
+TWO_BOXES = ("Intro here is a sentence that ends.\nUK Entry Requirements — Indicative\nBachelor's Often 2.4–2.8 GPA\nMaster's Often 50–60%\n"
+             "Australia Entry Levels\nBachelor's About 65–70%\nMaster's About 60–65%\nEnd sentence here is fine.")
+
+
+def test_each_block_has_its_own_title():
+    facts = [(u.text, u.lead) for u in split(TWO_BOXES) if u.kind == "fact"]
+    assert facts == [("Bachelor's Often 2.4–2.8 GPA", ("UK Entry Requirements — Indicative",)), ("Master's Often 50–60%", ("UK Entry Requirements — Indicative",)),
+                     ("Bachelor's About 65–70%", ("Australia Entry Levels",)), ("Master's About 60–65%", ("Australia Entry Levels",))]
+
+
+def test_an_australia_row_is_never_sent_under_the_uk_title():
+    units = split(TWO_BOXES)
+    ids = [f"1.{i + 1}" for i, u in enumerate(units) if u.kind == "fact"]
+    v = verdict(ids[2], content=TWO_BOXES, question="What are the requirements to study in the UK?")
+    assert not v.ok and v.why == "country"
+    v = verdict(ids[0], content=TWO_BOXES, question="What are the requirements to study in the UK?")
+    assert v.ok and "Australia" not in v.answer and "UK Entry Requirements — Indicative" in v.answer
+
+
+def test_a_heading_between_the_title_and_its_rows_gives_no_facts():
+    content = ("Intro here is a sentence that ends.\nUK Entry Requirements — Indicative\nYour Marks Convert Each University Sets Its Own Rule\n"
+               "Bachelor's Often 2.4–2.8 GPA\nMaster's Often 50–60%\nEnd sentence here is fine.")
+    assert not any(u.kind == "fact" for u in split(content))
+
+
+def test_a_line_without_a_figure_in_the_middle_ends_the_block():
+    content = "Intro here is a sentence that ends.\nUK Entry Requirements\nBachelor's Often 2.4–2.8 GPA\nMaster's Often 50–60%\nSee each university\nDoctorate Often 70–75%\nEnd sentence here is fine."
+    assert [u.text for u in split(content) if u.kind == "fact"] == ["Bachelor's Often 2.4–2.8 GPA", "Master's Often 50–60%"]
+
+
+@pytest.mark.parametrize("sentence", [
+    "Most Nepali students choose Canada because it offers work rights after study.",
+    "Many students now prefer Australia because the visa is quicker to get.",
+    "Students who want London should apply before the deadline in March.",
+])
+def test_an_unglue_never_cuts_before_a_place(sentence):
+    assert [u.text for u in split(f"A sentence comes first on this page.\n{sentence}")][1:] == [sentence]
+
+
+def test_an_unglue_cuts_only_a_word_the_page_also_writes_in_lower_case():
+    glued = "Always check the university's Nepal page Entry requirements can change each year and differ by course."
+    assert wa._unglue(glued, frozenset({"entry"})) == ["Always check the university's Nepal page", "Entry requirements can change each year and differ by course."]
+    assert wa._unglue(glued, frozenset()) == [glued]
+
+
+@pytest.mark.parametrize("contact", ["Call +977 9800000000", "hello@admizz.com", "www.admizzeducation.com", "Visit https://admizzeducation.com"])
+def test_a_contact_block_is_not_a_pickable_list(contact):
+    units = split(f"A sentence comes first on this page.\nContact the office\nKathmandu head office\n{contact}\nThe office opens early in the morning on weekdays.")
+    assert not any(u.kind in ("listhead", "item") for u in units)
