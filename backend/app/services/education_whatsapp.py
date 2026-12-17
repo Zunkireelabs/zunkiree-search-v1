@@ -240,12 +240,20 @@ async def find_texts(db, customer, config, site_id: str, query_text: str) -> lis
 class Unit:
     text: str            # exactly as on the page, extra spaces removed
     kind: str            # "sentence" | "question" | "item" (a list line) | "heading" | "line" (anything else) | "cut"
+                         # | "fact" (a row of a table or stat box) | "listhead" (the heading of a plain list)
     heading: str         # what stands above it: the nearest heading, or the question it answers
     para: int = 0        # which paragraph (line of the page) it is in
+    lead: tuple = ()     # a fact's table or box title, and its header row: always sent with it
+
+    @property
+    def full(self) -> str:
+        return "\n".join((*self.lead, self.text))
 
     @property
     def pickable(self) -> bool:
-        return self.kind == "sentence" and len(_plain(self.text).split()) >= MIN_SENTENCE_WORDS
+        if self.kind == "fact":
+            return len(_plain(self.text).split()) >= 3
+        return self.kind in ("sentence", "listhead") and len(_plain(self.text).split()) >= MIN_SENTENCE_WORDS - (2 if self.kind == "listhead" else 0)
 
 
 _ABBREVIATIONS = {
@@ -311,6 +319,143 @@ def _ends_properly(piece: str) -> bool:
     return not (bare[-1] == "." and last and last[-1].casefold() in _ABBREVIATIONS)
 
 
+# --- tables, stat boxes, plain lists and buttons --------------------------------------------------------------------------
+# What a page shows as a table, a stat box, a list or a call to action reaches us as bare lines. These helpers find the shapes
+# that can be told apart safely; anything doubtful stays as it was (not pickable).
+
+# one figure: a range ("2.4–2.8", "50–60%+"), a percentage, a decimal ("3.2+") or "3+". A bare number ("2027", "+2") is not one.
+_VALUE = re.compile(r"\d+(?:\.\d+)?\s*[–-]\s*\d+(?:\.\d+)?\s*%?\+?|\d+(?:\.\d+)?\s*%\+?|\d+\.\d+\+?|\d+\+")
+_BUTTON = re.compile(r"(?:→|->)\s*$")
+_FUNCTION_ENDINGS = {"the", "of", "a", "an", "and", "or", "to", "in", "for", "at", "by", "with", "from", "on", "as", "is", "are", "your", "our", "their", "its", "if", "that"}
+_NAMES = {"nepal", "nepali", "admizz", "education", "university", "universities", "college", "government", "embassy", "office", "council", "department",
+          "visa", "ielts", "pte", "toefl", "gpa", "neb", "english", "january", "february", "march", "april", "may", "june", "july", "august", "september",
+          "october", "november", "december"}
+
+
+def _plain_short(line: str) -> bool:
+    """A bare line: no sentence end, no question, no bullet, not a button, a path, a link or a footer."""
+    return (bool(line) and len(line.split()) <= 16 and not _ends_properly(line) and not line.rstrip().endswith("?") and not _BULLET.match(line)
+            and not _BUTTON.search(line) and _PATH not in line and _LINK_MARK not in line and not _FOOTER.match(line) and any(c.isalnum() for c in line))
+
+
+def _value_like(line: str) -> bool:
+    return bool(_VALUE.search(line))
+
+
+def _label_like(line: str) -> bool:
+    return not _value_like(line) and not re.search(r"\d", re.sub(r"\([^)]*\)", "", line))
+
+
+def _cells_to_rows(lines: list[str]) -> list[str]:
+    """A table or stat box whose cells arrive one per line becomes one line per row, cells joined with " | ", only where the shape is
+    certain: a title, then either label/number pairs, or a header of 3 or 4 cells and rows of as many (a label, then numbers)."""
+    out = list(lines)
+    i = 0
+    while i < len(out):
+        title = out[i]
+        if not (_plain_short(title) and _looks_like_a_heading(title) and not _value_like(title)):
+            i += 1
+            continue
+        j = i + 1
+        pairs = 0
+        while j + 2 * pairs + 1 < len(out) and all(_plain_short(c) for c in out[j + 2 * pairs:j + 2 * pairs + 2]) \
+                and _label_like(out[j + 2 * pairs]) and _value_like(out[j + 2 * pairs + 1]):
+            pairs += 1
+        if pairs >= 2:
+            out[j:j + 2 * pairs] = [f"{out[j + 2 * n]} | {out[j + 2 * n + 1]}" for n in range(pairs)]
+            i = j + pairs
+            continue
+        for k in (3, 4):          # a header of two cells cannot be told from the previous heading plus a title
+            header = out[j:j + k]
+            if len(header) < k or not all(_plain_short(c) and not _value_like(c) for c in header):
+                continue
+            rows, r = [], j + k
+            while r + k <= len(out) and all(_plain_short(c) for c in out[r:r + k]) and _label_like(out[r]) and all(_value_like(c) for c in out[r + 1:r + k]):
+                rows.append(" | ".join(out[r:r + k]))
+                r += k
+            if len(rows) >= 2:
+                out[j:r] = [" | ".join(header), *rows]
+                i = j + len(rows)
+                break
+        i += 1
+    return out
+
+
+def _fact_rows(lines: list[str]) -> dict[int, tuple]:
+    """line index -> (title, header or None) for the rows of a table or stat box. A row is a bare line with a range, a decimal, a
+    percentage or "3+" in it, under a title. A row of a table whose header we cannot see (two separate figures in one line, no " | ")
+    is left out: its columns could be read the wrong way round."""
+    found: dict[int, tuple] = {}
+    i = 0
+    while i < len(lines):
+        if not _plain_short(lines[i]):
+            i += 1
+            continue
+        j = i
+        while j < len(lines) and _plain_short(lines[j]):
+            j += 1
+        run = range(i, j)
+        rows = [k for k in run if _value_like(lines[k]) and len(_plain(lines[k]).split()) >= 3
+                and (" | " in lines[k] or len(_VALUE.findall(re.sub(r"\([^)]*\)", "", lines[k]))) <= 1)]
+        if len(rows) >= 2 and rows[0] > i:
+            first = rows[0]
+            header = lines[first - 1] if " | " in lines[first - 1] and not _value_like(lines[first - 1]) else None
+            tk = first - 2 if header else first - 1
+            if tk >= i and _looks_like_a_heading(lines[tk]) and not _value_like(lines[tk]):
+                found.update({k: (lines[tk], header) for k in rows})
+        i = j
+    return found
+
+
+def _plain_lists(lines: list[str], claimed: set[int]) -> set[int]:
+    """Indexes of the lines of plain lists: three or more bare lines in a row (a heading, then items). The first is the list's
+    heading; the rest are its items, never a heading or the context of what follows."""
+    out: set[int] = set()
+    i = 0
+    while i < len(lines):
+        if i in claimed or not (_plain_short(lines[i]) and _looks_like_a_heading(lines[i])):
+            i += 1
+            continue
+        j = i
+        while j < len(lines) and j not in claimed and _plain_short(lines[j]) and _looks_like_a_heading(lines[j]):
+            j += 1
+        if j - i >= 3:
+            out.update(range(i, j))
+        i = j
+    return out
+
+
+def _calls_to_action(lines: list[str], claimed: set[int]) -> set[int]:
+    """A button ("Book ... →") and the up to two lines of banner right above it ("Not sure your grades match? We compare your results...")."""
+    out: set[int] = set()
+    for i, line in enumerate(lines):
+        if not _BUTTON.search(line):
+            continue
+        out.add(i)
+        for k in (i - 1, i - 2):
+            if k < 0 or not lines[k] or k in claimed or len(lines[k].split()) > 25 or _PATH in lines[k]:
+                break
+            out.add(k)
+    return out
+
+
+def _unglue(piece: str) -> list[str]:
+    """"Always check the university's Nepal page Entry requirements can change each year." is a heading and a sentence the page
+    showed in two boxes and we received on one line. Cut only where a capitalised ordinary word follows a lower-case one, the head
+    is 3 to 8 words that do not end in a function word, and what is left is a whole sentence. Doubt means no cut."""
+    words = piece.split()
+    for k in range(3, min(9, len(words) - 4)):
+        prev, word, after = words[k - 1], words[k], words[k + 1]
+        head = " ".join(words[:k])
+        if (re.fullmatch(r"[a-z’']+", prev) and re.fullmatch(r"[A-Z][a-z]{2,}", word) and re.fullmatch(r"[a-z’']+", after)
+                and word.casefold() not in _NAMES and prev.casefold() not in _FUNCTION_ENDINGS
+                and not re.search(r"[,;:.!?—–()]", head) and sum(c.isalpha() for c in words[0]) > 0 and words[0][0].isupper()):
+            rest = " ".join(words[k:])
+            if _ends_properly(rest):
+                return [head, rest]
+    return [piece]
+
+
 def split_units(text: Text) -> list[Unit]:
     # A line that continues in lower case is the same sentence, wrapped. Blank lines end lists and paragraphs.
     lines: list[str] = []
@@ -322,12 +467,43 @@ def split_units(text: Text) -> list[Unit]:
         else:
             lines.append(line)
 
+    lines = _cells_to_rows(lines)
+    facts = _fact_rows(lines)
+    claimed = {k for k, (title, _header) in facts.items() for k in range(k, k + 1)}
+    for k in list(facts):                      # the whole run of a table or box, so nothing in it is taken for a list
+        a = k
+        while a > 0 and _plain_short(lines[a - 1]):
+            a -= 1
+        b = k
+        while b + 1 < len(lines) and _plain_short(lines[b + 1]):
+            b += 1
+        claimed.update(range(a, b + 1))
+    list_lines = _plain_lists(lines, claimed)
+    buttons = _calls_to_action(lines, claimed | list_lines)
+
     units: list[Unit] = []
     heading = ""
     in_list = bulleted = in_sources = False
     for para, line in enumerate(lines):
         if not line:
             in_list = False
+            continue
+        if para in buttons:
+            in_list = False
+            units.append(Unit(line, "line", heading, para))
+            continue
+        if para in facts:
+            title, header = facts[para]
+            units.append(Unit(line, "fact", heading, para, (title, header) if header else (title,)))
+            continue
+        if para in list_lines:
+            in_list = False
+            starts = para - 1 not in list_lines
+            if starts:
+                units.append(Unit(line, "listhead", heading, para))
+                heading = line
+            else:
+                units.append(Unit(line, "item", heading, para))
             continue
         line = _QA_LABEL.sub("", line)
         overlap = not units and line.startswith(("...", "…"))     # the chunker begins an overlapping piece with "..."
@@ -350,7 +526,7 @@ def split_units(text: Text) -> list[Unit]:
             units.append(Unit(line, "item", heading, para))
             continue
         in_list = False
-        for piece in _split_line(line):
+        for piece in (p for raw_piece in _split_line(line) for p in _unglue(raw_piece)):
             if _FOOTER.match(piece):
                 heading = ""
                 units.append(Unit(piece, "line", heading, para))
@@ -386,6 +562,9 @@ You get numbered sentences, each with an id, grouped by page. Return JSON only, 
 {"found": true, "sentences": ["1.2", "1.3"]}
 
 Rules:
+- Pick only text that states the actual answer: the requirement, number, document, date or rule the student asked about. Advice that something "differs", "varies" or "should be checked" is not an answer on its own. Prefer a table row or list that carries the real figures. A sentence that tells the reader to look below or at a table is not an answer.
+- Never pick a sales line, an offer of a free consultation, or a button.
+- If the page has no text that states the actual answer, return {"found": false, "sentences": []}: a person will help, which is better than a vague reply.
 - Pick the fewest sentences that answer the question, at most 3, all from the same page. If the question asks about two countries, pick from one page for each.
 - Return ids only. Do not write, translate or change any text: anything else you write is thrown away.
 - If no sentence answers the question, return {"found": false, "sentences": []}.
@@ -396,8 +575,8 @@ def _for_the_model(units: list[Unit], n: int) -> list[dict]:
     out = []
     for i, unit in enumerate(units):
         if unit.pickable:
-            text = unit.text
-            if text.endswith(":"):
+            text = unit.full
+            if text.endswith(":") or unit.kind == "listhead":
                 text = "\n".join([text, *(u.text for u in _list_after(units, i))])
             out.append({"id": f"{n}.{i + 1}", "text": text})
     return out
@@ -468,6 +647,11 @@ _LIMITS_WHAT_CAME_BEFORE = re.compile(r"^(however|but|except|unless|only if|this
                                       r"|this only|this applies only|this claim|that claim|this is wrong|that is wrong|this is untrue|that is untrue|that said|in some cases|in rare cases|exceptions?|note that|please note|तर|तथापि|tara)(?![\w\u0900-\u0963])", re.I)
 # How far ahead a "However..." is still taken to be about the picked sentence.
 _LOOK_AHEAD = 4
+# A sentence that points at something further down the page ("Treat the ranges below as indicative"). It may be sent only together with
+# the very next unit; otherwise the student is told to look at something we did not send.
+_POINTS_FORWARD = re.compile(r"\b(?:(?:ranges?|figures|table|tables|list|numbers|amounts|rates|requirements|details|steps|items|points|rows|levels|scores?)\s+(?:listed\s+)?below"
+                             r"|(?:see|shown|given|listed|described|outlined|detailed|set out)\s+below|the following(?!\s+(?:year|month|day|week|intake))"
+                             r"|as follows|following\s+(?:table|list|ranges?|figures|steps)|(?:table|list|figures|ranges?)\s+that\s+follows?)\b", re.I)
 # A sentence that announces the scope of what follows it ("The next rule is for PhD students only.").
 _SETS_THE_SCOPE = re.compile(r"\b(the (next|following)|as follows|below)\b", re.I)
 
@@ -536,12 +720,15 @@ def _has_number(text: str) -> bool:
     return bool(re.search(r"\d", text.translate(_DIGITS)))
 
 
+_STATED = ("sentence", "fact", "listhead")      # what the page itself states: checked for country, old years and negating headings
+
+
 def with_its_numbers(units: list[Unit], i: int) -> list[int] | None:
     """Unit i with its context. A sentence with a number brings the whole unbroken run of numbered sentences around it in its
     paragraph: "it rises to £1,203" means nothing without the amount before, and an amount without the "these rise to" after it
     is out of date. Stopping at the direct neighbours would send that neighbour without its own update."""
     wanted = [i]
-    if _has_number(units[i].text):
+    if units[i].kind == "sentence" and _has_number(units[i].text):
         for step in (-1, 1):
             k = i + step
             while 0 <= k < len(units) and units[k].kind == "sentence" and units[k].para == units[i].para and _has_number(units[k].text):
@@ -577,7 +764,7 @@ def with_its_context(units: list[Unit], i: int) -> list[int] | None:
         keep.update(between_them)      # everything up to the limiting sentence, so it still reads in order
         j = ahead
     for k in sorted(keep):
-        if units[k].text.endswith(":"):
+        if units[k].text.endswith(":") or units[k].kind == "listhead":
             items = _list_after(units, k)
             end = k + len(items) + 1
             # no list, or a list that runs to the end of the search piece: we cannot know it is all there
@@ -590,7 +777,7 @@ def with_its_context(units: list[Unit], i: int) -> list[int] | None:
 def _we_can_see_what_came_before(units: list[Unit], indexes: list[int]) -> bool:
     """False when the first sentence to be sent opens a search piece, or comes straight after a cut: "these rise to £1,570" may
     be about something only the previous piece says. A piece that opens with a heading, a path or a question is fine."""
-    first = next(k for k in indexes if units[k].kind == "sentence")
+    first = next(k for k in indexes if units[k].kind in _STATED)
     return first > 0 and units[first - 1].kind != "cut"
 
 
@@ -627,6 +814,10 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
         context = with_its_numbers(pages[t], u)
         if context is None or not _we_can_see_what_came_before(pages[t], context):
             return Verdict(False, "needs_missing_sentence")
+        for k in context:
+            unit = pages[t][k]
+            if unit.kind == "sentence" and not unit.text.endswith(":") and _POINTS_FORWARD.search(unit.text) and k + 1 not in context:
+                return Verdict(False, "points_at_something_not_sent")
         chosen.setdefault(t, set()).update(context)
 
     asked = countries_in(question, site_id)
@@ -643,21 +834,21 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
         page = countries_in(f"{text.title} {_plain(urlsplit(text.url).path)}", site_id) or countries_in(text.content, site_id)
         for k in indexes:
             unit = pages[t][k]
-            about = countries_in(unit.text, site_id) or countries_in(unit.heading, site_id) or _countries_above(pages[t], k, site_id) or page
+            about = countries_in(unit.full, site_id) or countries_in(unit.heading, site_id) or _countries_above(pages[t], k, site_id) or page
             # A list line or a question rides along with its sentence; the sentences themselves must be about what was asked.
-            if asked and unit.kind == "sentence" and about and not about & asked:
+            if asked and unit.kind in _STATED and about and not about & asked:
                 return Verdict(False, "country")
-            if unit.kind == "sentence":
+            if unit.kind in _STATED:
                 covered |= about
             for name, rx in _NEVER_REPEAT.items():
                 if name == "someone_elses_words" and unit.kind == "question":
                     continue      # "Can I work while I study?" is a student's question on a Q&A page, not a testimonial
-                if rx.search(unit.text) or (name == "myth" and rx.search(unit.heading)):
+                if rx.search(unit.full) or (name == "myth" and rx.search(unit.heading)):
                     return Verdict(False, name)
             # a negating heading would turn the sentence round; a question with a "not" in it is sent above its answer and does not
-            if unit.kind == "sentence" and _NEGATING_HEADING.search(unit.heading) and not unit.heading.endswith("?"):
+            if unit.kind in _STATED and (_NEGATING_HEADING.search(unit.heading) and not unit.heading.endswith("?") or unit.kind == "listhead" and _NEGATING_HEADING.search(unit.text)):
                 return Verdict(False, "negating_heading")
-            if names_an_old_year(unit.text):
+            if names_an_old_year(unit.full):
                 return Verdict(False, "old_year")
     if not asked <= covered:
         return Verdict(False, "country")
@@ -669,7 +860,7 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
         for name, rx in _NEVER_REPEAT.items():
             if name != "someone_elses_words" and rx.search(title):
                 return Verdict(False, name)
-        above = None
+        above, last_lead = None, ()
         if len(urls) > 1:
             lines.append(title)
             above = title
@@ -678,8 +869,22 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
                 unit = pages[t][k]
                 if unit.kind == "question":
                     continue          # a question is sent as the context line of its answer
+                if unit.kind == "fact":
+                    # the table's own title and header say what the row is about; they are sent once for a run of rows
+                    if unit.text in lines:
+                        continue
+                    if unit.lead != last_lead:
+                        lines.extend(unit.lead)
+                    lines.append(unit.text)
+                    last_lead, above = unit.lead, None
+                    continue
+                last_lead = ()
                 context = context_line(unit.heading, title)
                 if unit.text in lines:        # overlapping search pieces can hold the same sentence
+                    continue
+                if unit.kind == "listhead":
+                    lines.append(unit.text)    # the list's heading is its context
+                    above = context_line(unit.text, title)
                     continue
                 if context != above:
                     for name, rx in _NEVER_REPEAT.items():
