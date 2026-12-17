@@ -843,7 +843,14 @@ _MONTHS = {m: i for i, names in enumerate(
      ("september", "sep", "sept"), ("october", "oct"), ("november", "nov"), ("december", "dec")], 1) for m in names}
 _MONTH_RX = "|".join(sorted(_MONTHS, key=len, reverse=True))
 _DATE = re.compile(rf"(?:(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_RX})\.?,?\s+(\d{{4}})|({_MONTH_RX})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})|({_MONTH_RX})\.?,?\s+(\d{{4}}))\b", re.I)
-_CHANGE = re.compile(r"\b(?:rises?|rose|increas\w+|go(?:es)? up|goes? from|replac\w+|previously|formerly|until)\b|\bfrom\s+(?:\d{1,2}\s+)?(?:" + _MONTH_RX + r")\b|\bfor applications\s+(?:made |lodged |submitted )?(?:from|on or after|before)\b", re.I)
+_CHANGE = re.compile(
+    r"\b(?:rises?|rose|increas\w+|go(?:es)? up|drops?|dropp\w+|decreas\w+|reduc\w+|replac\w+|previously|formerly|until|now|was|were|new|updated)\b|\bgoes? from\b"
+    r"|\bfrom\s+(?:\d{1,2}\s+)?(?:" + _MONTH_RX + r")\b|\bfor applications\s+(?:made |lodged |submitted )?(?:from|on or after|before)\b", re.I)
+# a pronoun that stands for an earlier amount, doing the changing: "these rise to £1,570"
+_PRONOUN_CHANGE = re.compile(r"\b(?:these|those|they|it|this|that)\s+(?:will\s+|now\s+)?(?:rises?|rose|increas\w+|go up|goes up|drops?|decreas\w+|changes?|changed|chang\w+)\b", re.I)
+_PERIOD = re.compile(r"\b(?:(?:per|a|each|every|/)\s*(month|year|week|semester|term|day)|(monthly|yearly|annually|weekly|annual)|(month|year)ly)\b", re.I)
+_PERIOD_WORD = {"monthly": "month", "yearly": "year", "annually": "year", "annual": "year", "weekly": "week"}
+_CUR_NORM = {"£": "gbp", "gbp": "gbp", "$": "usd", "usd": "usd", "us$": "usd", "€": "eur", "eur": "eur", "aud": "aud", "a$": "aud", "cad": "cad", "can$": "cad", "c$": "cad", "npr": "npr", "nr": "npr", "nrs": "npr", "rs": "npr", "रु": "npr"}
 _CAVEAT = re.compile(r"\b(?:indicative|varies|vary|depends?|check|confirm|approximate\w*|subject to change|may change|can change|estimates?d?)\b", re.I)
 
 
@@ -882,19 +889,58 @@ def has_expired(text: str) -> bool:
     return bool(ends) and not live and all(d < today() for d in ends)
 
 
-def _same_amounts(units: list[Unit], i: int) -> set[int]:
-    """Other sentences that state this unit's amount, or an amount next to it, and say it changes: an old/new pair goes together."""
-    mine = {re.sub(r"\s", "", a) for a in _AMOUNT.findall(units[i].full)}
-    out: set[int] = set()
+_AMOUNT_PARTS = re.compile(rf"({_CUR})\s?(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s?(GBP|USD|AUD|CAD|EUR|NPR)\b", re.I)
+
+
+def amount_keys(text: str) -> dict[tuple, set[str]]:
+    """(currency, period) -> the amounts the text states for it: "£1,529 per month" is (gbp, month): 1529. A period is "per month",
+    "a year", "monthly"… found right after the amount; none means "" (a plain price)."""
+    out: dict[tuple, set[str]] = {}
+    for m in _AMOUNT_PARTS.finditer(text):
+        cur = (m.group(1) or m.group(4) or "").lower().rstrip(".")
+        number = (m.group(2) or m.group(3) or "").replace(",", "")
+        tail = text[m.end():m.end() + 40]
+        pm = _PERIOD.search(tail) or _PERIOD.search(text[max(0, m.start() - 70):m.start()] + " ")
+        period = ""
+        if pm:
+            word = next(g for g in pm.groups() if g)
+            period = _PERIOD_WORD.get(word.lower(), word.lower().replace("ly", "") if word.lower().endswith("ly") else word.lower())
+        out.setdefault((_CUR_NORM.get(cur, cur), period), set()).add(number)
+    return out
+
+
+def _pair_with(units: list[Unit], i: int) -> set[int] | None:
+    """The other sentences an amount in unit i must be sent with, or None when it cannot be sent at all. An old figure and the new one
+    that replaces it go together or not at all: another sentence on the PAGE (under any heading) that states a different amount of the
+    same kind ("per month", "a year"…) while one of the two says it changes. For a plain price with no period, only the neighbours
+    count. A sentence whose subject is only a pronoun doing the changing ("these rise to £1,570") needs what it points at."""
+    mine = amount_keys(units[i].full)
     if not mine:
-        return out
+        return set()
+    changes = bool(_CHANGE.search(units[i].full))
+    out: set[int] = set()
     for j, other in enumerate(units):
-        if j == i or other.kind != "sentence" or not _AMOUNT.search(other.text):
+        if j == i or other.kind not in ("sentence", "fact", "item") or not _AMOUNT.search(other.full):
             continue
-        theirs = {re.sub(r"\s", "", a) for a in _AMOUNT.findall(other.text)}
+        theirs = amount_keys(other.full)
         near = abs(j - i) <= 3 and other.heading == units[i].heading
-        if (mine & theirs or near) and (_CHANGE.search(other.text) or _CHANGE.search(units[i].full)):
-            out.add(j)
+        for key, amounts in mine.items():
+            if key not in theirs or not (theirs[key] - amounts):
+                continue
+            says = _CHANGE.search(other.full)
+            if key[1]:
+                if changes or says:
+                    out.add(j)
+            elif (near and says) or (theirs[key] & amounts and (changes or says)):
+                out.add(j)
+    if len(out) > 2:
+        return None                           # many candidates: we cannot tell which one the pair is
+    if _PRONOUN_CHANGE.search(units[i].text) and not out:
+        # "these rise to £1,570": what "these" are must be sent with it; the sentence just before it, if it states amounts
+        before = next((j for j in range(i - 1, max(-1, i - 3), -1) if units[j].kind == "sentence" and _AMOUNT.search(units[j].text)), None)
+        if before is None:
+            return None                       # nothing to point at
+        out.add(before)
     return out
 
 
@@ -945,7 +991,10 @@ def with_its_numbers(units: list[Unit], i: int) -> list[int] | None:
                 k += step
     for k in list(wanted):                      # an old/new pair goes together; so does a figure with the sentence that qualifies it
         if units[k].kind in ("sentence", "fact"):
-            wanted.extend(j for j in sorted(_same_amounts(units, k) | _caveats_of(units, k)) if j not in wanted)
+            pair = _pair_with(units, k)
+            if pair is None:
+                return None
+            wanted.extend(j for j in sorted(pair | _caveats_of(units, k)) if j not in wanted)
     keep: set[int] = set()
     for k in wanted:
         context = with_its_context(units, k)

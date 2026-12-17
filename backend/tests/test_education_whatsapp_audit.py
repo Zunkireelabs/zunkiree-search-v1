@@ -71,6 +71,48 @@ def test_P1_a_fee_line_with_its_old_figure_is_sent_as_it_is():
     assert v.ok and v.answer.split("\n")[-1] == "Visa fee (from July 1, 2026) AUD 2,500 (was AUD 2,000)"
 
 
+# --- P1 (review): old and new amounts under different headings, far apart ------------------------------------------------------------
+
+FAR = ("Living Costs\n\nFor living costs, UKVI requires you to show £1,529 per month in London or £1,171 per month elsewhere, for up to 9 months. This money must be held for 28 days.\n\n"
+       "Visa Steps\n\nThe visa usually takes three weeks to process. For applications from November 30, 2026, these rise to £1,570 per month in London and £1,203 per month outside London.\n")
+NO_DATE = "Funds\n\nYou must show £1,529 per month in London for up to 9 months.\n\nUpdates\n\nThe monthly amount in London is now £1,570 for new applications.\n"
+UK_Q = "How much money do I need for a visa?"
+
+
+@pytest.mark.parametrize("content,old,new,old_start,new_start", [
+    (FAR, "£1,529", "£1,570", "For living costs", "For applications from November 30"),
+    (NO_DATE, "£1,529", "£1,570", "You must show", "The monthly amount"),
+])
+@pytest.mark.parametrize("which", ["old", "new"])
+def test_P1_review_an_old_amount_never_goes_without_its_new_one_wherever_it_is_on_the_page(content, old, new, old_start, new_start, which):
+    units = split(content)
+    v = neutral(*ids(units, old_start if which == "old" else new_start), content=content, question=UK_Q)
+    assert v.ok and old in v.answer and new in v.answer
+
+
+def test_P1_review_a_sentence_that_says_these_rise_with_nothing_to_point_at_is_refused():
+    content = "Visa Steps\n\nThe visa usually takes three weeks to process. For applications from November 30, 2026, these rise to £1,570 and £1,203.\n"
+    assert neutral("1.3", content=content, question=UK_Q).why == "needs_missing_sentence"
+
+
+def test_P1_review_a_pronoun_sentence_with_the_amounts_just_before_it_goes_with_them():
+    content = f"Funds\n\nYou must show £1,529 per month in London.\nFor applications from November 30, 2026, these rise to £1,570 and £1,203.\n"
+    v = neutral("1.3", content=content, question=UK_Q)
+    assert v.ok and "£1,529" in v.answer
+
+
+def test_P1_review_unrelated_amounts_of_different_kinds_are_not_pulled_together():
+    content = "Fees\n\nThe visa fee is £558 for every student.\n\nLiving\n\nYou must show £1,529 per month in London now.\n"
+    v = neutral("1.2", content=content, question=UK_Q)
+    assert v.ok and "£1,529" not in v.answer
+
+
+def test_P1_review_amount_keys_know_currency_and_period():
+    assert wa.amount_keys("show £1,529 per month in London or £1,171 a month elsewhere") == {("gbp", "month"): {"1529", "1171"}}
+    assert wa.amount_keys("The fee is £558.") == {("gbp", ""): {"558"}}
+    assert wa.amount_keys("EUR 992 monthly and EUR 11,904 per year") == {("eur", "month"): {"992"}, ("eur", "year"): {"11904"}}
+
+
 # --- P2. figures that can't be sent -----------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("line", [
@@ -281,3 +323,9 @@ def test_G2_serious_messages_go_to_a_person(question):
 ])
 def test_G2_normal_questions_are_not_sent_to_a_person(question):
     assert not wa.is_sensitive(question) or "court" in question
+
+
+def test_P1_review_when_the_pair_cannot_be_told_from_several_candidates_nothing_is_sent():
+    content = ("Funds\n\nYou must show £1,529 per month in London.\n\nA\n\nThe amount is now £1,570 per month.\n\nB\n\nIt was £1,400 per month before.\n\n"
+               "C\n\nFrom January 1, 2027 it becomes £1,600 per month.\n")
+    assert neutral("1.2", content=content, question=UK_Q).why == "needs_missing_sentence"
