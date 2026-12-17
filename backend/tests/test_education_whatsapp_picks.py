@@ -59,6 +59,7 @@ a good IELTS or PTE score can strengthen a borderline file
 Not sure your grades match a UK course?
 Admizz Education compares your results with real university requirements.
 Get Free Guidance →
+
 Beyond GPA — What Else Counts
 English test or accepted alternative
 Personal statement or SOP that matches your course
@@ -139,7 +140,7 @@ def test_A_picking_the_lists_heading_sends_the_heading_and_the_whole_list():
 
 def test_A_a_list_cut_off_by_the_end_of_the_search_piece_is_not_sent():
     cut = "Beyond GPA — What Else Counts\nEnglish test or accepted alternative\nPersonal statement or SOP that matches your course\nClear explanation of any study gap"
-    assert verdict("1.2", content=f"A sentence comes first on this page.\n{cut}").why == "needs_missing_sentence"
+    assert verdict("1.2", content=f"A sentence comes first on this page.\n\n{cut}").why == "needs_missing_sentence"
 
 
 def test_A_two_lines_are_not_a_list():
@@ -183,9 +184,9 @@ def test_C_other_ways_of_pointing_down_the_page(sentence):
     assert verdict("1.2", content=f"Overview\n{sentence}\nA separate line follows the sentence on the page.").why == "points_at_something_not_sent"
 
 
-def test_C_a_sentence_followed_by_what_it_points_at_is_fine_when_both_are_sent():
+def test_C_a_pointer_is_refused_even_when_what_it_points_at_is_sent_too():
     v = verdict("1.2", "1.3", content="Overview\nThe rule for PhD students is below.\nPhD students need a research proposal.")
-    assert v.ok
+    assert (v.ok, v.why) == (False, "points_elsewhere")      # EDGEX-292 P7: refuse, don't trim
 
 
 def test_C_below_as_a_comparison_is_not_pointing():
