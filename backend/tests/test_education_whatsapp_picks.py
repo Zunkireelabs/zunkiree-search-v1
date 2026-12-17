@@ -362,3 +362,8 @@ def test_an_unglue_cuts_only_a_word_the_page_also_writes_in_lower_case():
 def test_a_contact_block_is_not_a_pickable_list(contact):
     units = split(f"A sentence comes first on this page.\nContact the office\nKathmandu head office\n{contact}\nThe office opens early in the morning on weekdays.")
     assert not any(u.kind in ("listhead", "item") for u in units)
+
+
+def test_a_place_is_never_cut_before_even_if_the_page_writes_it_in_lower_case():
+    sentence = "Most Nepali students choose Canada because it offers work rights after study."
+    assert wa._unglue(sentence, frozenset({"canada", "nepali"})) == [sentence]
