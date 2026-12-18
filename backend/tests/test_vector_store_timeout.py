@@ -179,3 +179,28 @@ async def test_event_loop_stays_free_during_a_slow_sync_call():
     # The ticker made progress *during* the blocking call rather than being
     # starved until it finished.
     assert len(ticked) == 5
+
+
+class _CountingIndex:
+    def __init__(self, counts):
+        self.counts = list(counts)
+
+    def upsert(self, **kwargs):
+        from types import SimpleNamespace
+        return SimpleNamespace(upserted_count=self.counts.pop(0))
+
+
+@pytest.mark.asyncio
+async def test_upsert_raises_when_pinecone_reports_fewer_vectors_than_sent():
+    service = _service_with_fake_index(_CountingIndex([0]))
+    with pytest.raises(RuntimeError, match="upserted 0 of 5"):
+        await service.upsert_vectors([{"id": str(i), "values": [0.1]} for i in range(5)], namespace="ns")
+
+
+@pytest.mark.asyncio
+async def test_upsert_sums_counts_over_batches_and_tolerates_a_missing_count():
+    vs = [{"id": str(i), "values": [0.1]} for i in range(60)]
+    assert await _service_with_fake_index(_CountingIndex([50, 10])).upsert_vectors(vs, namespace="ns") == 60
+    with pytest.raises(RuntimeError, match="upserted 55 of 60"):
+        await _service_with_fake_index(_CountingIndex([50, 5])).upsert_vectors(vs, namespace="ns")
+    assert await _service_with_fake_index(_RecordingIndex()).upsert_vectors(vs, namespace="ns") == 60      # returns None: trusted

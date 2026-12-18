@@ -81,15 +81,20 @@ class VectorStoreService:
         # Batch upserts to stay under Pinecone's 4MB request limit.
         # With 3072-dim embeddings (~12KB per vector), 50 vectors ≈ 600KB.
         batch_size = 50
+        upserted = 0
         for i in range(0, len(vectors), batch_size):
             batch = vectors[i:i + batch_size]
-            await _run_bounded(
+            response = await _run_bounded(
                 self.index.upsert,
                 vectors=batch,
                 namespace=namespace,
                 timeout=PINECONE_WRITE_TIMEOUT_SECONDS,
                 _bound=PINECONE_WRITE_TIMEOUT_SECONDS,
             )
+            count = getattr(response, "upserted_count", None)
+            upserted += count if isinstance(count, int) and not isinstance(count, bool) else len(batch)   # no count given (fakes): trust the call
+        if upserted < len(vectors):
+            raise RuntimeError(f"Pinecone upserted {upserted} of {len(vectors)} vectors")
         return len(vectors)
 
     async def query_vectors(

@@ -264,12 +264,23 @@ async def _classify(store: PreparedStore, page: PreparedPage) -> PageResult:
     return result
 
 
-async def _write_and_verify(store: PreparedStore, page: PreparedPage, result: PageResult, action: str) -> bool:
+VERIFY_WAIT_SECONDS, VERIFY_INTERVAL_SECONDS = 15.0, 2.5       # a vector fetched right after an upsert can lag; wait a bounded time before calling it missing
+
+
+async def _write_and_verify(store: PreparedStore, page: PreparedPage, result: PageResult, action: str,
+                            pause: Callable[[float], object] | None = None, verify_wait: float = 0.0) -> bool:
     expected, job_id = len(page.chunks), str(page.job_id)
     try:
         written = await store.write_page(page)
         job_id = written.job_id
         found = await store.verify_job(job_id, expected)
+        waited = 0.0
+        while pause is not None and found.vectors < expected and waited < verify_wait:      # rows are committed; only vectors can lag
+            r = pause(VERIFY_INTERVAL_SECONDS)
+            if hasattr(r, "__await__"):
+                await r
+            waited += VERIFY_INTERVAL_SECONDS
+            found = await store.verify_job(job_id, expected)
         if found.rows != expected or found.vectors != expected:
             raise PageWriteError(f"verification failed: expected {expected} rows and {expected} vectors, found {found.rows} and {found.vectors}", job_id)
         result.action, result.job_id, result.rows, result.vectors = action, job_id, found.rows, found.vectors
@@ -286,7 +297,8 @@ async def _write_and_verify(store: PreparedStore, page: PreparedPage, result: Pa
 
 async def run_prepared_ingestion(pages: list[PreparedPage], store: PreparedStore, *, manifest: dict, dispositions: dict[str, Disposition],
                                  target: Target, mode: str = "dry_run", approval: ExecutionApproval | None = None, resume: bool = False,
-                                 order: list[str] | None = None, max_tokens: int = DEFAULT_MAX_TOKENS) -> RunReport:
+                                 order: list[str] | None = None, max_tokens: int = DEFAULT_MAX_TOKENS,
+                                 pause: Callable[[float], object] | None = None, verify_wait: float = 0.0) -> RunReport:
     report = RunReport(mode=mode)
     if mode not in ("dry_run", "execute"):
         report.status, report.problems = "refused", [f"unknown mode {mode!r}"]
@@ -326,10 +338,10 @@ async def run_prepared_ingestion(pages: list[PreparedPage], store: PreparedStore
             except Exception as error:
                 result.action, result.error, stopped = "failed", f"cleanup failed: {error}", True
                 break
-            if not await _write_and_verify(store, page, result, "recovered_and_added"):
+            if not await _write_and_verify(store, page, result, "recovered_and_added", pause, verify_wait):
                 stopped = True
                 break
-        elif not await _write_and_verify(store, page, result, "added"):
+        elif not await _write_and_verify(store, page, result, "added", pause, verify_wait):
             stopped = True
             break
     report.status = "dry_run" if mode == "dry_run" else "stopped" if stopped else "completed_with_review_items" if review else "completed"
