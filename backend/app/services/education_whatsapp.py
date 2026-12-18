@@ -139,8 +139,27 @@ _SENSITIVE = re.compile(
 )
 
 
+# EDGEX-292 (G2): things a person must read, never a page. A refusal in the past, distress or self-harm, legal trouble, and someone sharing
+# the numbers of a card, account or passport. Doubt means a person.
+_SERIOUS = re.compile(
+    r"\b(?:i|we|he|she|they|my \w+)\s+(?:was|were|got|have been|has been|had been|am|is)\s+(?:refused|rejected|denied)\b|\b(?:got|been|was|were)\s+(?:refused|rejected|denied)\b"
+    r"|\b(?:visa|bhisa)\s+(?:refusal|rejection|denial|reject|refuse)\w*|\b(?:refused|rejected|denied)\s+(?:a |the |my |for a |for the )?(?:visa|bhisa)\b|\b(?:previous|earlier|past|last)\s+(?:visa\s+)?(?:refusal|rejection)\b"
+    r"|\b(?:suicid\w*|kill myself|killing myself|end my life|want to die|wish i was dead|self harm|selfharm|hurt myself|harm myself|no reason to live|depress\w*|hopeless|can t cope|cannot cope|panic attacks?|mental breakdown|no one cares)\b"
+    r"|\b(?:marna man|marnu parcha|marna chahanchu|aatmahatya|atmahatya|jiuna man chaina|jivan sakincha|depression)\b"
+    r"|आत्महत्या|मर्न मन|मर्न चाहन्छु|बाँच्न मन छैन|डिप्रेसन|निराश|तनावमा"
+    r"|\b(?:deport\w*|overstay\w*|police|arrest\w*|court|lawyer|attorney|immigration ban|banned from|criminal record|convicted|detained|detention)\b"
+    r"|\b(?:pakrau|adalat|kanuni|jail)\b|पुलिस|प्रहरी|अदालत|पक्राउ|कारबाही|जेल")
+_SECRET_WORDS = re.compile(r"\b(?:passport|card|credit|debit|account|bank|iban|swift|pin|otp|cvv|password|login)\b|राहदानी|पासपोर्ट|कार्ड|खाता|पासवर्ड", re.I)
+
+
+def shares_secrets(question: str) -> bool:
+    """A long number next to a passport, card, account or password word, or a passport-shaped code."""
+    digits = re.sub(r"(?<=\d)[ -](?=\d)", "", question.translate(_DIGITS))
+    return bool(re.search(r"\b[A-Z]{1,2}\d{6,8}\b", question)) or bool(_SECRET_WORDS.search(question) and re.search(r"\d{6,}", digits)) or bool(re.search(r"\d{13,19}", digits))
+
+
 def is_sensitive(question: str) -> bool:
-    return bool(_SENSITIVE.search(_plain(question)))
+    return bool(_SENSITIVE.search(_plain(question))) or bool(_SERIOUS.search(_plain(question))) or shares_secrets(question)
 
 
 # --- 4. Nepali about money, visas, admission or deadlines ----------------------------------------------------------------
@@ -240,12 +259,20 @@ async def find_texts(db, customer, config, site_id: str, query_text: str) -> lis
 class Unit:
     text: str            # exactly as on the page, extra spaces removed
     kind: str            # "sentence" | "question" | "item" (a list line) | "heading" | "line" (anything else) | "cut"
+                         # | "fact" (a row of a table or stat box) | "listhead" (the heading of a plain list)
     heading: str         # what stands above it: the nearest heading, or the question it answers
     para: int = 0        # which paragraph (line of the page) it is in
+    lead: tuple = ()     # a fact's table or box title, and its header row: always sent with it
+
+    @property
+    def full(self) -> str:
+        return "\n".join((*self.lead, self.text))
 
     @property
     def pickable(self) -> bool:
-        return self.kind == "sentence" and len(_plain(self.text).split()) >= MIN_SENTENCE_WORDS
+        if self.kind == "fact":
+            return len(_plain(self.text).split()) >= 3
+        return self.kind in ("sentence", "listhead") and len(_plain(self.text).split()) >= MIN_SENTENCE_WORDS - (2 if self.kind == "listhead" else 0)
 
 
 _ABBREVIATIONS = {
@@ -311,16 +338,255 @@ def _ends_properly(piece: str) -> bool:
     return not (bare[-1] == "." and last and last[-1].casefold() in _ABBREVIATIONS)
 
 
+# --- tables, stat boxes, plain lists and buttons --------------------------------------------------------------------------
+# What a page shows as a table, a stat box, a list or a call to action reaches us as bare lines. These helpers find the shapes
+# that can be told apart safely; anything doubtful stays as it was (not pickable).
+
+# one figure: a range ("2.4–2.8", "50–60%+"), a percentage, a decimal ("3.2+") or "3+". A bare number ("2027", "+2") is not one.
+_VALUE = re.compile(r"\d+(?:\.\d+)?\s*[–-]\s*\d+(?:\.\d+)?\s*%?\+?|\d+(?:\.\d+)?\s*%\+?|\d+\.\d+\+?|\d+\+")
+_BUTTON = re.compile(r"(?:→|->)\s*$")
+_FUNCTION_ENDINGS = {"the", "of", "a", "an", "and", "or", "to", "in", "for", "at", "by", "with", "from", "on", "as", "is", "are", "your", "our", "their", "its", "if", "that"}
+_NAMES = {"nepal", "nepali", "admizz", "education", "university", "universities", "college", "government", "embassy", "office", "council", "department",
+          "visa", "ielts", "pte", "toefl", "gpa", "neb", "english", "january", "february", "march", "april", "may", "june", "july", "august", "september",
+          "october", "november", "december"}
+
+
+_CUR = r"(?:£|\$|€|GBP|USD|AUD|CAD|EUR|NPR|NRs?\.?|Rs\.?|रु\.?|CAN\$|C\$|A\$)"
+_AMOUNT = re.compile(rf"{_CUR}\s?\d[\d,]*(?:\.\d+)?(?:\s?(?:lakhs?|k)\b)?|\b\d[\d,]*(?:\.\d+)?\s?(?:GBP|USD|AUD|CAD|EUR|NPR)\b", re.I)
+_SCORE = re.compile(r"\b(?:IELTS|PTE|TOEFL|GPA|CEFR|SAT|GMAT|GRE|Duolingo)\b\D{0,14}\d|\d[\d.]*\+?\s*(?:GPA|IELTS|PTE|TOEFL)\b", re.I)
+_UNIT_FIG = re.compile(r"\b\d[\d.,]*\s*(?:(?:working|business|calendar)\s+)?(?:months?|weeks?|days?|years?|yrs?|hours?|hrs?|credits?|%|percent)(?!\w)", re.I)
+_LEVEL = re.compile(r"bachelor|undergrad|master|postgrad|\bphd\b|doctor|diploma|\+\s?2|foundation|\bug\b|\bpg\b|\bmba\b|after (?:bachelor|\+2|12th|plus)", re.I)
+_JUNK_WORD = re.compile(r"^[A-Za-z]{1,12}$")
+
+
+def _is_junk(line: str, page_title: str) -> bool:
+    """A line that says nothing about what comes under it: a lone word ("html", "Introduction"), or the page's own title."""
+    if not line:
+        return True
+    if _JUNK_WORD.match(line):
+        return True
+    head = line.split(" | ")[0].strip().casefold()
+    title = " ".join((page_title or "").split()).split(" | ")[0].strip().casefold()
+    return bool(title) and head == title
+
+
+def _figure_count(line: str) -> int:
+    """How many separate amounts a line states. "X (was Y)" and "X = Y" (a conversion) count once."""
+    t = re.sub(r"\((?:was|from|previously|formerly)\b[^)]*\)", "", line, flags=re.I)
+    t = re.sub(r"=\s*[^=]*$", "", t)
+    return len(_AMOUNT.findall(t))
+
+
+def _bare_fact_candidate(line: str) -> bool:
+    """A bare "label value" line (a fee, a fund, a score): at least two words of label and one amount, score, percentage or duration."""
+    if not _plain_short(line) or _CONTACT.search(line) or line.startswith(("📅", "©")):
+        return False
+    if len(line.split()) > 14 or len(_split_line(line)) > 1:
+        return False
+    label = re.sub(_UNIT_FIG, " ", re.sub(_AMOUNT, " ", line))
+    if len(re.findall(r"[^\W\d_]{2,}", label)) < 2:
+        return False
+    if not (_AMOUNT.search(line) or _SCORE.search(line) or _UNIT_FIG.search(line)):
+        return False
+    return _figure_count(line) <= 1 and len(_VALUE.findall(re.sub(r"\([^)]*\)", "", line))) <= 1 + (1 if _AMOUNT.search(line) else 0)
+
+
+def _plain_short(line: str) -> bool:
+    """A bare line: no sentence end, no question, no bullet, not a button, a path, a link or a footer."""
+    return (bool(line) and len(line.split()) <= 16 and not _ends_properly(line) and not line.rstrip().endswith("?") and not _BULLET.match(line)
+            and not _BUTTON.search(line) and _PATH not in line and _LINK_MARK not in line and not _FOOTER.match(line) and any(c.isalnum() for c in line))
+
+
+def _value_like(line: str) -> bool:
+    return bool(_VALUE.search(line))
+
+
+def _label_like(line: str) -> bool:
+    return not _value_like(line) and not re.search(r"\d", re.sub(r"\([^)]*\)", "", line))
+
+
+def _cells_to_rows(lines: list[str]) -> list[str]:
+    """A table or stat box whose cells arrive one per line becomes one line per row, cells joined with " | ", only where the shape is
+    certain: a title, then either label/number pairs, or a header of 3 or 4 cells and rows of as many (a label, then numbers)."""
+    out = list(lines)
+    i = 0
+    while i < len(out):
+        title = out[i]
+        if not (_plain_short(title) and _looks_like_a_heading(title) and not _value_like(title)):
+            i += 1
+            continue
+        j = i + 1
+        pairs = 0
+        while j + 2 * pairs + 1 < len(out) and all(_plain_short(c) for c in out[j + 2 * pairs:j + 2 * pairs + 2]) \
+                and _label_like(out[j + 2 * pairs]) and _value_like(out[j + 2 * pairs + 1]):
+            pairs += 1
+        if pairs >= 2:
+            out[j:j + 2 * pairs] = [f"{out[j + 2 * n]} | {out[j + 2 * n + 1]}" for n in range(pairs)]
+            i = j + pairs
+            continue
+        for k in (3, 4):          # a header of two cells cannot be told from the previous heading plus a title
+            header = out[j:j + k]
+            if len(header) < k or not all(_plain_short(c) and not _value_like(c) for c in header):
+                continue
+            rows, r = [], j + k
+            while r + k <= len(out) and all(_plain_short(c) for c in out[r:r + k]) and _label_like(out[r]) and all(_value_like(c) for c in out[r + 1:r + k]):
+                rows.append(" | ".join(out[r:r + k]))
+                r += k
+            if len(rows) >= 2:
+                out[j:r] = [" | ".join(header), *rows]
+                i = j + len(rows)
+                break
+        i += 1
+    return out
+
+
+def _fact_rows(lines: list[str], page_title: str = "") -> dict[int, tuple]:
+    """line index -> (title, header or None) for the rows of a table or stat box, one block at a time. A block is: a title (a bare,
+    heading-like line with no figure), then optionally a header row (cells joined with " | "), then at least two rows directly under
+    it. A row is a bare line with a real figure in it. The title must start the run of bare lines or come right after a row of an
+    earlier block, so a heading that sits between two blocks never becomes the title of the wrong one; a line without a figure in
+    the middle of the rows ends the block. No title, no facts. A row with two separate figures in one line and no " | " is left
+    out: its columns could be read the wrong way round."""
+    def is_row(k: int) -> bool:
+        line = lines[k]
+        return (_plain_short(line) and _value_like(line) and len(_plain(line).split()) >= 3
+                and (" | " in line or len(_VALUE.findall(re.sub(r"\([^)]*\)", "", line))) <= 1))
+
+    found: dict[int, tuple] = {}
+    for k in range(len(lines)):
+        if k in found or lines[k].startswith(("...", "…")) or not (_plain_short(lines[k]) and _looks_like_a_heading(lines[k]) and not _value_like(lines[k])):
+            continue
+        above = k - 1
+        while above >= 0 and lines[above] and _is_junk(lines[above], page_title):
+            above -= 1                                  # a lone word ("html") or the page title above a title says nothing
+        if above >= 0 and _plain_short(lines[above]) and above not in found:
+            continue                                    # something bare and not a row stands above it: not the start of a block
+        h = k + 1
+        header = None
+        if h < len(lines) and " | " in lines[h] and _plain_short(lines[h]) and not _value_like(lines[h]):
+            header, h = lines[h], h + 1
+        rows = []
+        while h + len(rows) < len(lines) and is_row(h + len(rows)):
+            rows.append(h + len(rows))
+        if len(rows) >= 2:
+            found.update({r: (lines[k], header) for r in rows})
+    return found
+
+
+# a phone number, an email or a web address: a footer or contact block, not a list that answers anything
+_CONTACT = re.compile(r"@|https?:|www\.|\b[\w-]+\.(?:com|org|net|edu|np|gov\.\w+|ac\.\w+|co\.\w+)\b|\b[\w-]+\.(?:uk|au|ca|de)/|\+?\d[\d\s().-]{7,}\d", re.I)
+
+
+def _has_contact(line: str) -> bool:
+    """A phone number (9+ digits), an email or a web address."""
+    for m in _CONTACT.finditer(line):
+        text = m.group(0)
+        if re.fullmatch(r"\+?[\d\s().-]+", text):
+            if len(re.sub(r"\D", "", text)) >= 9 and not re.search(r"\d{1,2}\s*[–-]\s*\d{1,2}\s+\d{1,2}\s*[–-]", text):
+                return True
+            continue
+        return True
+    return False
+
+
+_GENERIC_LIST_HEADS = {"quick answer", "introduction", "overview", "summary", "conclusion", "at a glance", "key takeaways", "the details", "details",
+                       "table of contents", "about this guide", "frequently asked questions", "faq", "faqs", "sources", "related articles"}
+
+
+def _plain_lists(lines: list[str], claimed: set[int], page_title: str = "") -> set[int]:
+    """Indexes of the lines of plain lists: three or more short bare lines in a row with no figure in them, right under a heading path,
+    a blank line or the start of a block. The first is the list's heading; the rest are its items. The page's own title, a generic
+    heading ("Quick Answer", "Introduction") and runs of lines with figures (those are facts, not a list) never start one."""
+    out: set[int] = set()
+    i = 0
+    while i < len(lines):
+        if i in claimed or not (_plain_short(lines[i]) and _looks_like_a_heading(lines[i])):
+            i += 1
+            continue
+        j = i
+        while j < len(lines) and j not in claimed and _plain_short(lines[j]) and _looks_like_a_heading(lines[j]):
+            j += 1
+        run = lines[i:j]
+        under_a_heading = i == 0 or not lines[i - 1] or _PATH in lines[i - 1] or lines[i - 1].rstrip().endswith(":")
+        if (j - i >= 3 and under_a_heading and not any(_CONTACT.search(x) or re.search(r"\d", x) for x in run)
+                and not _is_junk(run[0], page_title) and run[0].casefold().rstrip(":") not in _GENERIC_LIST_HEADS
+                and all(len(x.split()) <= 10 for x in run)):
+            out.update(range(i, j))
+        i = j
+    return out
+
+
+def _calls_to_action(lines: list[str], claimed: set[int]) -> set[int]:
+    """A button ("Book ... →") and the up to two lines of banner right above it ("Not sure your grades match? We compare your results...")."""
+    out: set[int] = set()
+    for i, line in enumerate(lines):
+        if not _BUTTON.search(line):
+            continue
+        out.add(i)
+        for k in (i - 1, i - 2):
+            if k < 0 or not lines[k] or k in claimed or len(lines[k].split()) > 25 or _PATH in lines[k]:
+                break
+            out.add(k)
+    return out
+
+
+def _is_place(word: str) -> bool:
+    return any(word.casefold() == w for words in _MORE_COUNTRIES.values() for w in words)
+
+
+def _unglue(piece: str, lower_words: frozenset = frozenset()) -> list[str]:
+    """"Always check the university's Nepal page Entry requirements can change each year." is a heading and a sentence the page
+    showed in two boxes and we received on one line. Cut only where a capitalised ordinary word follows a lower-case one, the head
+    is 3 to 8 words that do not end in a function word, and what is left is a whole sentence. The capitalised word must be an ordinary
+    word: the page also writes it in lower case somewhere ("entry"); a place or a name ("Canada", "London") never is. Doubt means no cut."""
+    words = piece.split()
+    for k in range(3, min(9, len(words) - 4)):
+        prev, word, after = words[k - 1], words[k], words[k + 1]
+        head = " ".join(words[:k])
+        if (re.fullmatch(r"[a-z’']+", prev) and re.fullmatch(r"[A-Z][a-z]{2,}", word) and re.fullmatch(r"[a-z’']+", after)
+                and word.casefold() not in _NAMES and word.casefold() in lower_words and not _is_place(word) and prev.casefold() not in _FUNCTION_ENDINGS
+                and not re.search(r"[,;:.!?—–()]", head) and sum(c.isalpha() for c in words[0]) > 0 and words[0][0].isupper()):
+            rest = " ".join(words[k:])
+            if _ends_properly(rest):
+                return [head, rest]
+    return [piece]
+
+
 def split_units(text: Text) -> list[Unit]:
     # A line that continues in lower case is the same sentence, wrapped. Blank lines end lists and paragraphs.
     lines: list[str] = []
     for raw in unicodedata.normalize("NFC", text.content).replace("\r", "\n").split("\n"):
         line = " ".join(raw.split())
+        if line == "html":                    # a stray word the page extractor leaves in some hero blocks
+            continue
         if (line and lines and lines[-1] and line[0].isalpha() and line[0].islower() and not _BULLET.match(line)
                 and not _ends_properly(lines[-1]) and _PATH not in lines[-1] and _LINK_MARK not in line and _LINK_MARK not in lines[-1]):
             lines[-1] = f"{lines[-1]} {line}"
         else:
             lines.append(line)
+
+    lower_words = frozenset(w for w in re.findall(r"[^\W\d_]+", text.content) if w.islower())
+    lines = _cells_to_rows(lines)
+    facts = _fact_rows(lines, text.title)
+    claimed: set[int] = set()
+    for k in facts:                            # the whole run around a table or box, so nothing in it is taken for a list
+        a = k
+        while a > 0 and _plain_short(lines[a - 1]):
+            a -= 1
+        b = k
+        while b + 1 < len(lines) and _plain_short(lines[b + 1]):
+            b += 1
+        claimed.update(range(a, b + 1))
+    bare = {k for k, line in enumerate(lines) if k not in claimed and _bare_fact_candidate(line)}
+    for k in sorted(bare):          # two bare lines (not junk, not facts) above it: its title is ambiguous, so it is not a fact
+        above, names = k - 1, 0
+        while above >= 0 and _plain_short(lines[above]) and above not in bare:
+            names += 0 if _is_junk(lines[above], text.title) else 1
+            above -= 1
+        if names >= 2:
+            bare.discard(k)
+    list_lines = _plain_lists(lines, claimed | bare, text.title)
+    buttons = _calls_to_action(lines, claimed | list_lines | bare)
 
     units: list[Unit] = []
     heading = ""
@@ -328,6 +594,30 @@ def split_units(text: Text) -> list[Unit]:
     for para, line in enumerate(lines):
         if not line:
             in_list = False
+            continue
+        if para in buttons:
+            in_list = False
+            units.append(Unit(line, "line", heading, para))
+            continue
+        if para in facts:
+            title, header = facts[para]
+            units.append(Unit(line, "fact", heading, para, (title, header) if header else (title,)))
+            continue
+        if para in bare:
+            in_list = False
+            if _AMOUNT.search(line) or not re.search(r"%|\bGPA\b", line) or _LEVEL.search(f"{line} {heading} {text.title}"):
+                units.append(Unit(line, "fact", heading, para))
+            else:
+                units.append(Unit(line, "line", heading, para))      # a % or GPA with no level (bachelor's, master's…) is not safe to send
+            continue
+        if para in list_lines:
+            in_list = False
+            starts = para - 1 not in list_lines
+            if starts:
+                units.append(Unit(line, "listhead", heading, para))
+                heading = line
+            else:
+                units.append(Unit(line, "item", heading, para))
             continue
         line = _QA_LABEL.sub("", line)
         overlap = not units and line.startswith(("...", "…"))     # the chunker begins an overlapping piece with "..."
@@ -350,7 +640,7 @@ def split_units(text: Text) -> list[Unit]:
             units.append(Unit(line, "item", heading, para))
             continue
         in_list = False
-        for piece in _split_line(line):
+        for piece in (p for raw_piece in _split_line(line) for p in _unglue(raw_piece, lower_words)):
             if _FOOTER.match(piece):
                 heading = ""
                 units.append(Unit(piece, "line", heading, para))
@@ -386,6 +676,9 @@ You get numbered sentences, each with an id, grouped by page. Return JSON only, 
 {"found": true, "sentences": ["1.2", "1.3"]}
 
 Rules:
+- Pick only text that states the actual answer: the requirement, number, document, date or rule the student asked about. Advice that something "differs", "varies" or "should be checked" is not an answer on its own. Prefer a table row or list that carries the real figures. A sentence that tells the reader to look below or at a table is not an answer.
+- Never pick a sales line, an offer of a free consultation, or a button.
+- If the page has no text that states the actual answer, return {"found": false, "sentences": []}: a person will help, which is better than a vague reply.
 - Pick the fewest sentences that answer the question, at most 3, all from the same page. If the question asks about two countries, pick from one page for each.
 - Return ids only. Do not write, translate or change any text: anything else you write is thrown away.
 - If no sentence answers the question, return {"found": false, "sentences": []}.
@@ -396,8 +689,8 @@ def _for_the_model(units: list[Unit], n: int) -> list[dict]:
     out = []
     for i, unit in enumerate(units):
         if unit.pickable:
-            text = unit.text
-            if text.endswith(":"):
+            text = unit.full
+            if text.endswith(":") or unit.kind == "listhead":
                 text = "\n".join([text, *(u.text for u in _list_after(units, i))])
             out.append({"id": f"{n}.{i + 1}", "text": text})
     return out
@@ -468,6 +761,11 @@ _LIMITS_WHAT_CAME_BEFORE = re.compile(r"^(however|but|except|unless|only if|this
                                       r"|this only|this applies only|this claim|that claim|this is wrong|that is wrong|this is untrue|that is untrue|that said|in some cases|in rare cases|exceptions?|note that|please note|तर|तथापि|tara)(?![\w\u0900-\u0963])", re.I)
 # How far ahead a "However..." is still taken to be about the picked sentence.
 _LOOK_AHEAD = 4
+# A sentence that points at something further down the page ("Treat the ranges below as indicative"). It may be sent only together with
+# the very next unit; otherwise the student is told to look at something we did not send.
+_POINTS_FORWARD = re.compile(r"\b(?:(?:ranges?|figures|table|tables|list|numbers|amounts|rates|requirements|details|steps|items|points|rows|levels|scores?)\s+(?:listed\s+)?below"
+                             r"|(?:see|shown|given|listed|described|outlined|detailed|set out)\s+below|the following(?!\s+(?:year|month|day|week|intake))"
+                             r"|as follows|following\s+(?:table|list|ranges?|figures|steps)|(?:table|list|figures|ranges?)\s+that\s+follows?)\b", re.I)
 # A sentence that announces the scope of what follows it ("The next rule is for PhD students only.").
 _SETS_THE_SCOPE = re.compile(r"\b(the (next|following)|as follows|below)\b", re.I)
 
@@ -494,6 +792,8 @@ def today() -> date:
 def names_an_old_year(sentence: str) -> bool:
     text = sentence.translate(_DIGITS)
     if _HISTORY_WORDS.search(text):
+        return False
+    if _has_live_start(text):          # "…until 31 August 2026, and CAD 23,448 from 1 September 2026": the old date is half of a pair
         return False
     for match in _YEAR.finditer(text):
         if _MONEY_BEFORE.search(text[:match.start()]) or _MONEY_AFTER.search(text[match.end():]):
@@ -536,17 +836,165 @@ def _has_number(text: str) -> bool:
     return bool(re.search(r"\d", text.translate(_DIGITS)))
 
 
+# --- amounts that change on a date, old figures, caveats ---------------------------------------------------------------------
+
+_MONTHS = {m: i for i, names in enumerate(
+    [("january", "jan"), ("february", "feb"), ("march", "mar"), ("april", "apr"), ("may",), ("june", "jun"), ("july", "jul"), ("august", "aug"),
+     ("september", "sep", "sept"), ("october", "oct"), ("november", "nov"), ("december", "dec")], 1) for m in names}
+_MONTH_RX = "|".join(sorted(_MONTHS, key=len, reverse=True))
+_DATE = re.compile(rf"(?:(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_RX})\.?,?\s+(\d{{4}})|({_MONTH_RX})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})|({_MONTH_RX})\.?,?\s+(\d{{4}}))\b", re.I)
+_CHANGE = re.compile(
+    r"\b(?:rises?|rose|increas\w+|go(?:es)? up|drops?|dropp\w+|decreas\w+|reduc\w+|replac\w+|previously|formerly|until|now|was|were|new|updated)\b|\bgoes? from\b"
+    r"|\bfrom\s+(?:\d{1,2}\s+)?(?:" + _MONTH_RX + r")\b|\bfor applications\s+(?:made |lodged |submitted )?(?:from|on or after|before)\b", re.I)
+# a pronoun that stands for an earlier amount, doing the changing: "these rise to £1,570"
+_PRONOUN_CHANGE = re.compile(r"\b(?:these|those|they|it|this|that)\s+(?:will\s+|now\s+)?(?:rises?|rose|increas\w+|go up|goes up|drops?|decreas\w+|changes?|changed|chang\w+)\b", re.I)
+_PERIOD = re.compile(r"\b(?:(?:per|a|each|every|/)\s*(month|year|week|semester|term|day)|(monthly|yearly|annually|weekly|annual)|(month|year)ly)\b", re.I)
+_PERIOD_WORD = {"monthly": "month", "yearly": "year", "annually": "year", "annual": "year", "weekly": "week"}
+_CUR_NORM = {"£": "gbp", "gbp": "gbp", "$": "usd", "usd": "usd", "us$": "usd", "€": "eur", "eur": "eur", "aud": "aud", "a$": "aud", "cad": "cad", "can$": "cad", "c$": "cad", "npr": "npr", "nr": "npr", "nrs": "npr", "rs": "npr", "रु": "npr"}
+_CAVEAT = re.compile(r"\b(?:indicative|varies|vary|depends?|check|confirm|approximate\w*|subject to change|may change|can change|estimates?d?)\b", re.I)
+
+
+def _dates_in(text: str) -> list[tuple[int, int, date]]:
+    out = []
+    for m in _DATE.finditer(text):
+        g = m.groups()
+        try:
+            if g[0]:
+                d = date(int(g[2]), _MONTHS[g[1].lower()], int(g[0]))
+            elif g[3]:
+                d = date(int(g[5]), _MONTHS[g[3].lower()], int(g[4]))
+            else:
+                year, month = int(g[7]), _MONTHS[g[6].lower()]
+                d = date(year + (month == 12), month % 12 + 1, 1)      # "until October 2026": the end of that month
+                d = date.fromordinal(d.toordinal() - 1)
+        except ValueError:
+            continue
+        out.append((m.start(), m.end(), d))
+    return out
+
+
+def _has_live_start(text: str) -> bool:
+    return any(re.search(r"(?:from|after|since|starting|beginning|on or after)$", text[max(0, start - 30):start].lower().rstrip(" ,")) for start, _e, _d in _dates_in(text))
+
+
+def has_expired(text: str) -> bool:
+    """True when every date range in the text has ended before today and nothing in it starts or runs on: an old figure, not a current one."""
+    ends, live = [], False
+    for start, _end, d in _dates_in(text):
+        before = text[max(0, start - 30):start].lower().rstrip(" ,")
+        if re.search(r"(?:until|through|till|before|by|ending|up to|expires?|expired|to|and|-|–)$", before) and not re.search(r"\bfrom$", before):
+            ends.append(d)
+        elif re.search(r"(?:from|after|since|starting|beginning|on or after)$", before) or d >= today():
+            live = True
+    return bool(ends) and not live and all(d < today() for d in ends)
+
+
+_AMOUNT_PARTS = re.compile(rf"({_CUR})\s?(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s?(GBP|USD|AUD|CAD|EUR|NPR)\b", re.I)
+
+
+def amount_keys(text: str) -> dict[tuple, set[str]]:
+    """(currency, period) -> the amounts the text states for it: "£1,529 per month" is (gbp, month): 1529. A period is "per month",
+    "a year", "monthly"… found right after the amount; none means "" (a plain price)."""
+    out: dict[tuple, set[str]] = {}
+    for m in _AMOUNT_PARTS.finditer(text):
+        cur = (m.group(1) or m.group(4) or "").lower().rstrip(".")
+        number = (m.group(2) or m.group(3) or "").replace(",", "")
+        tail = text[m.end():m.end() + 40]
+        pm = _PERIOD.search(tail) or _PERIOD.search(text[max(0, m.start() - 70):m.start()] + " ")
+        period = ""
+        if pm:
+            word = next(g for g in pm.groups() if g)
+            period = _PERIOD_WORD.get(word.lower(), word.lower().replace("ly", "") if word.lower().endswith("ly") else word.lower())
+        out.setdefault((_CUR_NORM.get(cur, cur), period), set()).add(number)
+    return out
+
+
+def _pair_with(units: list[Unit], i: int) -> set[int] | None:
+    """The other sentences an amount in unit i must be sent with, or None when it cannot be sent at all. An old figure and the new one
+    that replaces it go together or not at all: another sentence on the PAGE (under any heading) that states a different amount of the
+    same kind ("per month", "a year"…) while one of the two says it changes. For a plain price with no period, only the neighbours
+    count. A sentence whose subject is only a pronoun doing the changing ("these rise to £1,570") needs what it points at."""
+    mine = amount_keys(units[i].full)
+    if not mine:
+        return set()
+    changes = bool(_CHANGE.search(units[i].full))
+    out: set[int] = set()
+    for j, other in enumerate(units):
+        if j == i or other.kind not in ("sentence", "fact", "item") or not _AMOUNT.search(other.full):
+            continue
+        theirs = amount_keys(other.full)
+        near = abs(j - i) <= 3 and other.heading == units[i].heading
+        for key, amounts in mine.items():
+            if key not in theirs or not (theirs[key] - amounts):
+                continue
+            says = _CHANGE.search(other.full)
+            if key[1]:
+                if changes or says:
+                    out.add(j)
+            elif (near and says) or (theirs[key] & amounts and (changes or says)):
+                out.add(j)
+    if len(out) > 2:
+        return None                           # many candidates: we cannot tell which one the pair is
+    if _PRONOUN_CHANGE.search(units[i].text) and not out:
+        # "these rise to £1,570": what "these" are must be sent with it; the sentence just before it, if it states amounts
+        before = next((j for j in range(i - 1, max(-1, i - 3), -1) if units[j].kind == "sentence" and _AMOUNT.search(units[j].text)), None)
+        if before is None:
+            return None                       # nothing to point at
+        out.add(before)
+    return out
+
+
+def _caveats_of(units: list[Unit], i: int) -> set[int]:
+    """The sentences in this figure's own paragraph that carry a caveat (indicative, varies, check, confirm…)."""
+    if not (_AMOUNT.search(units[i].full) or _SCORE.search(units[i].full) or _UNIT_FIG.search(units[i].full) or "%" in units[i].full):
+        return set()
+    return {j for j, u in enumerate(units) if j != i and u.kind == "sentence" and u.para == units[i].para and _CAVEAT.search(u.text)}
+
+
+_CONTACT_OR_SALES = re.compile(
+    r"\b(?:free\s+(?:no[- ]commitment\s+)?(?:consultations?|counsell?ing|advice|guidance|session|call|assessment|help)|consultations?|book\s+(?:a|an|your)\s+(?:free\s+)?(?:consult\w*|counsell?\w*|call|session|slot|demo|meeting|appointment)"
+    r"|book\s+(?:now|today|free)|call\s+us|reach\s+out|visit\s+our\s+office|apply\s+now|contact\s+us|whatsapp\s+us|get\s+started|talk\s+to\s+(?:a|our)\s+(?:counsell?or|advis[eo]r|expert)|speak\s+to\s+(?:a|our)\s+(?:counsell?or|advis[eo]r|expert))\b", re.I)
+_POINTS_ELSEWHERE = re.compile(
+    r"^(?:below|above)\b|\b(?:below|above)\s*[.:;,)]?\s*$|\b(?:listed|shown|given|mentioned|described|outlined|detailed|noted|see|steps|table|list|ranges?|figures|breakdown|information|details|sections?)\s+(?:below|above)\b"
+    r"|\bsee\s+(?:the|our|more|here|also|below|above|full)\b|\bthis\s+(?:page|guide|post|article|table|chart|image|graph|infographic)\b|\bhere\s+(?:is|are)\b|\bclick\b|\b(?:the|our)\s+link\b|\bread\s+more\b", re.I)
+_EXAMPLE = re.compile(r"\b(?:assum(?:es|ed|ing)|for example|for instance|e\.g\.|sample|illustrative|hypothetical)\b", re.I)
+_EUROPEAN = {"de", "uk", "france", "netherlands", "ireland", "finland", "denmark", "sweden", "norway", "italy", "spain", "poland", "switzerland", "austria",
+             "hungary", "latvia", "lithuania", "malta", "cyprus", "europe"}
+
+
+def unsafe_line(line: str, kind: str) -> str | None:
+    """Why a line may never be sent, whatever it is: contact details, a sales line, a pointer to something not sent, an example total."""
+    if _has_contact(line) or _CONTACT_OR_SALES.search(line):
+        return "contact_or_sales"
+    if kind == "question":
+        return None
+    if _POINTS_ELSEWHERE.search(line):
+        return "points_elsewhere"
+    if _EXAMPLE.search(line) and re.search(r"\d", line):
+        return "example_total"
+    return None
+
+
+_STATED = ("sentence", "fact", "listhead")      # what the page itself states: checked for country, old years and negating headings
+
+
 def with_its_numbers(units: list[Unit], i: int) -> list[int] | None:
     """Unit i with its context. A sentence with a number brings the whole unbroken run of numbered sentences around it in its
     paragraph: "it rises to £1,203" means nothing without the amount before, and an amount without the "these rise to" after it
     is out of date. Stopping at the direct neighbours would send that neighbour without its own update."""
     wanted = [i]
-    if _has_number(units[i].text):
+    if units[i].kind == "sentence" and _has_number(units[i].text):
         for step in (-1, 1):
             k = i + step
             while 0 <= k < len(units) and units[k].kind == "sentence" and units[k].para == units[i].para and _has_number(units[k].text):
                 wanted.append(k)
                 k += step
+    for k in list(wanted):                      # an old/new pair goes together; so does a figure with the sentence that qualifies it
+        if units[k].kind in ("sentence", "fact"):
+            pair = _pair_with(units, k)
+            if pair is None:
+                return None
+            wanted.extend(j for j in sorted(pair | _caveats_of(units, k)) if j not in wanted)
     keep: set[int] = set()
     for k in wanted:
         context = with_its_context(units, k)
@@ -577,7 +1025,7 @@ def with_its_context(units: list[Unit], i: int) -> list[int] | None:
         keep.update(between_them)      # everything up to the limiting sentence, so it still reads in order
         j = ahead
     for k in sorted(keep):
-        if units[k].text.endswith(":"):
+        if units[k].text.endswith(":") or units[k].kind == "listhead":
             items = _list_after(units, k)
             end = k + len(items) + 1
             # no list, or a list that runs to the end of the search piece: we cannot know it is all there
@@ -590,7 +1038,7 @@ def with_its_context(units: list[Unit], i: int) -> list[int] | None:
 def _we_can_see_what_came_before(units: list[Unit], indexes: list[int]) -> bool:
     """False when the first sentence to be sent opens a search piece, or comes straight after a cut: "these rise to £1,570" may
     be about something only the previous piece says. A piece that opens with a heading, a path or a question is fine."""
-    first = next(k for k in indexes if units[k].kind == "sentence")
+    first = next(k for k in indexes if units[k].kind in _STATED)
     return first > 0 and units[first - 1].kind != "cut"
 
 
@@ -627,7 +1075,25 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
         context = with_its_numbers(pages[t], u)
         if context is None or not _we_can_see_what_came_before(pages[t], context):
             return Verdict(False, "needs_missing_sentence")
+        for k in context:
+            unit = pages[t][k]
+            if unit.kind == "sentence" and not unit.text.endswith(":") and _POINTS_FORWARD.search(unit.text) and k + 1 not in context:
+                return Verdict(False, "points_at_something_not_sent")
         chosen.setdefault(t, set()).update(context)
+
+    for t, indexes in chosen.items():
+        sent_units = [pages[t][k] for k in sorted(indexes)]
+        if any(u.kind not in ("sentence", "question", "item", "fact", "listhead") for u in sent_units):
+            return Verdict(False, "needs_missing_sentence")        # a stat, a cut piece or a bare line is never sent
+        if has_expired(" ".join(u.full for u in sent_units if u.kind in ("sentence", "fact", "item"))):
+            return Verdict(False, "expired")
+        for u in sent_units:
+            bad = unsafe_line(u.full, u.kind)
+            if bad:
+                return Verdict(False, bad)
+            # a very short answer ("Absolutely.") only goes under the question it answers
+            if u.kind == "sentence" and len(_plain(u.text).split()) < MIN_SENTENCE_WORDS and not (_path_parts(u.heading)[-1:] or [""])[0].endswith("?"):
+                return Verdict(False, "too_short")
 
     asked = countries_in(question, site_id)
     if not asked and search_text(question, history) != question:
@@ -643,21 +1109,21 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
         page = countries_in(f"{text.title} {_plain(urlsplit(text.url).path)}", site_id) or countries_in(text.content, site_id)
         for k in indexes:
             unit = pages[t][k]
-            about = countries_in(unit.text, site_id) or countries_in(unit.heading, site_id) or _countries_above(pages[t], k, site_id) or page
+            about = countries_in(unit.full, site_id) or countries_in(unit.heading, site_id) or _countries_above(pages[t], k, site_id) or page
             # A list line or a question rides along with its sentence; the sentences themselves must be about what was asked.
-            if asked and unit.kind == "sentence" and about and not about & asked:
+            if asked and unit.kind in _STATED and about and not about & asked:
                 return Verdict(False, "country")
-            if unit.kind == "sentence":
+            if unit.kind in _STATED:
                 covered |= about
             for name, rx in _NEVER_REPEAT.items():
                 if name == "someone_elses_words" and unit.kind == "question":
                     continue      # "Can I work while I study?" is a student's question on a Q&A page, not a testimonial
-                if rx.search(unit.text) or (name == "myth" and rx.search(unit.heading)):
+                if rx.search(unit.full) or (name == "myth" and rx.search(unit.heading)):
                     return Verdict(False, name)
             # a negating heading would turn the sentence round; a question with a "not" in it is sent above its answer and does not
-            if unit.kind == "sentence" and _NEGATING_HEADING.search(unit.heading) and not unit.heading.endswith("?"):
+            if unit.kind in _STATED and (_NEGATING_HEADING.search(unit.heading) and not unit.heading.endswith("?") or unit.kind == "listhead" and _NEGATING_HEADING.search(unit.text)):
                 return Verdict(False, "negating_heading")
-            if names_an_old_year(unit.text):
+            if names_an_old_year(unit.full):
                 return Verdict(False, "old_year")
     if not asked <= covered:
         return Verdict(False, "country")
@@ -669,7 +1135,7 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
         for name, rx in _NEVER_REPEAT.items():
             if name != "someone_elses_words" and rx.search(title):
                 return Verdict(False, name)
-        above = None
+        above, last_lead = None, ()
         if len(urls) > 1:
             lines.append(title)
             above = title
@@ -678,8 +1144,22 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
                 unit = pages[t][k]
                 if unit.kind == "question":
                     continue          # a question is sent as the context line of its answer
+                if unit.kind == "fact" and unit.lead:
+                    # the table's own title and header say what the row is about; they are sent once for a run of rows
+                    if unit.text in lines:
+                        continue
+                    if unit.lead != last_lead:
+                        lines.extend(unit.lead)
+                    lines.append(unit.text)
+                    last_lead, above = unit.lead, None
+                    continue
+                last_lead = ()
                 context = context_line(unit.heading, title)
                 if unit.text in lines:        # overlapping search pieces can hold the same sentence
+                    continue
+                if unit.kind == "listhead":
+                    lines.append(unit.text)    # the list's heading is its context
+                    above = context_line(unit.text, title)
                     continue
                 if context != above:
                     for name, rx in _NEVER_REPEAT.items():
@@ -690,6 +1170,18 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
                     lines.append(context)
                     above = context
                 lines.append(unit.text)
+    # Every line that is sent, titles and context lines too: no contact details or sales, and one country at most.
+    named: set[str] = set()
+    for line in lines[1:]:
+        bad = unsafe_line(line, "question" if line.endswith("?") else "sentence")
+        if bad:
+            return Verdict(False, bad)
+        named |= countries_in(line, site_id)
+    others = named - {"europe"}
+    if "europe" in named and not (others <= _EUROPEAN and (asked <= _EUROPEAN if asked else True)):
+        return Verdict(False, "country")                          # "Europe" goes with a European country, not with Canada
+    if (asked and not others <= asked) or (not asked and len(others) > 1):
+        return Verdict(False, "country")
     answer = "\n".join(lines)
     if len(answer) > MAX_ANSWER_CHARS:
         return Verdict(False, "too_long")

@@ -759,8 +759,8 @@ def test_the_real_chunkers_overlapping_piece_starts_cut():
 @pytest.mark.parametrize("content,ok", [
     ("For applications from November 30, 2026, these rise to £1,570 and £1,203.\nLiving costs\nThe office can explain the rest to you.", False),
     ("...and £1,171 per month elsewhere, for up to 9 months. For applications from November 30, 2026, these rise to £1,570 and £1,203.", False),
-    ("Living costs\nFor applications from November 30, 2026, these rise to £1,570 and £1,203.", True),
-    ("Frequently Asked Questions › How much do I show?\nFor applications from November 30, 2026, these rise to £1,570 and £1,203.", True),
+    ("Living costs\nFor applications from November 30, 2026, these rise to £1,570 and £1,203.", False),
+    ("Frequently Asked Questions › How much do I show?\nFor applications from November 30, 2026, these rise to £1,570 and £1,203.", False),
 ], ids=["opens the piece", "straight after a cut", "under a heading", "under a path line"])
 def test_a_sentence_whose_predecessor_we_cannot_see_is_not_sent(content, ok):
     text = wa.Text(content, "Study in the UK", f"{HOST}/study-in-the-uk")
