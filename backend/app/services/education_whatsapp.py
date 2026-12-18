@@ -244,18 +244,18 @@ _TOPICS: list[tuple[str, re.Pattern, re.Pattern]] = [(name, re.compile(q, re.I),
     ("blocked", r"blocked account|sperrkonto", r"blocked account|sperrkonto|proof of funds|€\s?\d"),
     ("gs", r"genuine student|\bGTE\b|genuine temporary", r"genuine|\bGTE\b"),
     ("visa_cost", r"visa (?:application )?(?:fee|charge|cost)s?|(?:fee|cost) of (?:the |a )?(?:student )?visa|how much is the (?:\w+ )?(?:student )?visa\b|health surcharge|\bIHS\b",
-     r"visa (?:application )?(?:fee|charge|cost)|health surcharge|\bfees?\b|£\s?\d|\$\s?\d|€\s?\d|AUD|CAD"),
+     r"\bvisa\b|surcharge|\bIHS\b|application (?:fee|charge)|immigration health"),
     ("post_study", r"post[- ]?study|graduate (?:route|visa)|\bPGWP\b|\bOPT\b|temporary graduate|(?:stay|work|remain).{0,30}after (?:i |my |the )?(?:finish|complet|graduat|stud|degree)|after (?:my )?(?:studies|graduation|degree)",
      r"post[- ]?study|graduate (?:route|visa)|\bPGWP\b|post-graduation|\bOPT\b|subclass 485|temporary graduate|job.?seek|work (?:visa|permit|rights) after|(?:stay|work|remain).{0,40}after|after (?:your|the|their) (?:degree|studies|graduation|course)|\d+-month (?:post-study|graduate|work|visa)"),
     ("work", r"\bwork(?:ing)?\b|\bjobs?\b|part[- ]?time|employment", r"\bwork(?:ing|s|ed)?\b|\bjobs?\b|part-time|employ|\bOPT\b|\bCPT\b|Werkstudent|hours? (?:per|a) (?:week|fortnight)"),
-    ("english", r"IELTS|\bPTE\b|TOEFL|Duolingo|english (?:score|test|requirement|level|proficiency)|CEFR", r"IELTS|\bPTE\b|TOEFL|Duolingo|English|CEFR|language"),
-    ("scholarship", r"scholarship|bursar|financial aid|funding", r"scholarship|bursar|\bgrants?\b|stipend|assistantship|\bawards?\b|fully funded|merit|bursary"),
+    ("english", r"IELTS|\bPTE\b|TOEFL|Duolingo|english (?:score|test|requirement|level|proficiency)|CEFR", r"IELTS|\bPTE\b|TOEFL|Duolingo|CEFR|English (?:language )?(?:test|score|proficiency|requirement|level)|language (?:test|proficiency|requirement)|TestDaF|\bDSH\b|Goethe"),
+    ("scholarship", r"scholarship|bursar|financial aid|funding", r"scholarship|bursar|stipend|assistantship|fully funded|financial aid"),
     ("dependants", r"\b(?:wife|husband|spouse|partner|dependants?|dependents?|children|kids)\b|bring my family", r"dependants?|dependents?|spouse|partner|wife|husband|children|family|\bF-2\b"),
-    ("documents", r"documents?|paperwork|checklist", r"document|passport|transcript|\bSOP\b|statement of purpose|recommendation|certificate|proof|letter|checklist|\bCoE\b|I-20|photos?"),
-    ("intake", r"intakes?|when (?:should|can|do|to) (?:i )?apply|deadlines?", r"intake|september|january|february|may\b|october|deadline|term\b|semester|apply (?:early|\d+ months)|months before"),
+    ("documents", r"documents?|paperwork|checklist", r"document|passport|transcript|\bSOP\b|statement of purpose|letters? of recommendation|certificate|checklist|\bCoE\b|I-20|bank statement"),
+    ("intake", r"intakes?|when (?:should|can|do|to) (?:i )?apply|deadlines?", r"intake|\bSeptember\b|\bJanuary\b|\bFebruary\b|\bOctober\b|deadline|apply (?:early|\d+ months)|months before"),
     ("gap", r"study gap|gap year|gap in", r"\bgaps?\b"),
-    ("funds", r"how much money|funds? (?:do i|to show|required)|bank balance|proof of funds", r"funds?|bank|balance|savings|money|£\s?\d|\$\s?\d|€\s?\d|AUD|CAD"),
-    ("tuition", r"tuition|(?:cost|fees?) (?:of|for) (?:studying|study)|how much (?:does it cost|is it) to study|study(?:ing)? (?:costs?|fees)", r"tuition|(?:study|studying) (?:costs?|fees)|(?:fees|costs?) (?:range|per (?:year|semester))|per year|annual fee"),
+    ("funds", r"how much money|funds? (?:do i|to show|required)|bank balance|proof of funds", r"\bfunds?\b|\bbank\b|balance|maintenance|savings|living (?:costs?|expenses)|show.{0,30}money|money.{0,30}show|\bshow\b.{0,40}(?:£|\$|€|AUD|CAD|CAN\$)\s?\d|blocked account|proof of"),
+    ("tuition", r"tuition|(?:cost|fees?) (?:of|for) (?:studying|study)|how much (?:does it cost|is it) to study|study(?:ing)? (?:costs?|fees)", r"tuition|(?:study|studying) (?:costs?|fees)|course fees?|(?:fees|costs?) (?:of|for) (?:the )?(?:course|degree|program)"),
     ("courses", r"\bnursing\b|\bcourses?\b|\bprograms?\b|which subjects", r"course|program|nursing|degree|computer|engineering|subject|major|\bIT\b"),
 ]]
 
@@ -720,9 +720,6 @@ def split_units(text: Text) -> list[Unit]:
             in_list = False
             if _AMOUNT.search(line) or not re.search(r"%|\bGPA\b", line) or _LEVEL.search(f"{line} {heading} {text.title}"):
                 units.append(Unit(line, "fact", heading, para))
-                label, _sep, amount = line.rpartition(" | ")
-                if label and " | " not in label and _AMOUNT_ONLY.match(amount):
-                    heading = label                  # a label with its amount underneath is still what the lines after it are about
             else:
                 units.append(Unit(line, "line", heading, para))      # a % or GPA with no level (bachelor's, master's…) is not safe to send
             continue
@@ -993,6 +990,13 @@ def _has_live_start(text: str) -> bool:
     return any(re.search(r"(?:from|after|since|starting|beginning|on or after)$", text[max(0, start - 30):start].lower().rstrip(" ,")) for start, _e, _d in _dates_in(text))
 
 
+def _is_end_date(text: str, start: int) -> bool:
+    """Is the date at `start` the end of a range? Only the end words (until, through, till, before, ending, expires, "to <date>"), or a
+    dash straight after another year ("1 September 2025 – 31 August 2026"). "and" and "by" do not end anything."""
+    before = text[max(0, start - 30):start].lower().rstrip(" ,")
+    return bool(re.search(r"(?:until|through|till|before|ending|expires?|expired|to)$", before) or re.search(r"\d{4}\s*[–-]$", before))
+
+
 def is_stale_from(text: str) -> bool:
     """An amount that applies "from <date>" with no end date is current for a year; after that nobody has confirmed it. The page may
     have changed, so it goes to a person. (names_an_old_year lets an old year pass when a "from <date>" is in the text; this is the limit.)"""
@@ -1002,8 +1006,7 @@ def is_stale_from(text: str) -> bool:
     for start, _end, d in dates:
         if not re.search(r"(?:from|after|since|starting|beginning|on or after)$", text[max(0, start - 30):start].lower().rstrip(" ,")):
             continue
-        ended_later = any(
-            s2 > start and re.search(r"(?:until|through|till|before|by|ending|up to|expires?|to|and|-|–)$", text[max(0, s2 - 30):s2].lower().rstrip(" ,")) for s2, _e2, _d2 in dates)
+        ended_later = any(s2 > start and _is_end_date(text, s2) for s2, _e2, _d2 in dates)
         if not ended_later and (today() - d).days > 365:
             return True
     return False
@@ -1332,7 +1335,7 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
         return Verdict(False, "country")
     heads = [pages[t][k].heading for t in chosen for k in chosen[t]]
     titles = [texts[t].title for t in chosen]
-    if topic_mismatch(question, history, "\n".join([*lines[1:], *heads, *titles]), lines[1:], titles):
+    if topic_mismatch(question, history, "\n".join([*lines[1:], *heads]), lines[1:], titles):
         return Verdict(False, "wrong_topic")
     answer = "\n".join(lines)
     if len(answer) > MAX_ANSWER_CHARS:

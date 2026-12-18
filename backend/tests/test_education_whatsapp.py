@@ -670,7 +670,8 @@ def test_a_path_line_is_never_pickable(line):
 @pytest.mark.parametrize("line", ["AUD 500 – AUD 800 per year", "GBP 558", "NPR 12,000 at the clinic", "रु. ५,००० प्रति वर्ष"])
 def test_an_amount_in_a_currency_code_is_not_a_heading(line):
     split = units(f"Health cover for students\n{line}\nTotal costs vary by city and course.")
-    assert split[-1].heading == "Health cover for students"
+    # EDGEX-293: a line with an amount is never what the lines after it sit under (a merged "label | amount" row is a fact, not a heading)
+    assert split[-1].heading != line and "|" not in split[-1].heading
 
 
 def test_a_line_of_sums_is_not_a_heading():

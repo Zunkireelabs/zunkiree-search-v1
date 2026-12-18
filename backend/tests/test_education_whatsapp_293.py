@@ -252,3 +252,76 @@ def test_7_the_old_year_rule_and_the_limit_work_together(monkeypatch):
     assert neutral("1.2", content=f"Funds\n{pair}\n{OPEN}", question="How much money must I show?").ok
     monkeypatch.setattr(wa, "today", lambda: date(2027, 10, 1))
     assert neutral("1.2", content=f"Funds\n{pair}\n{OPEN}", question="How much money must I show?").why == "stale"
+
+
+# --- review round 1 (EDGEX-293) ---------------------------------------------------------------------------------------------------
+
+def test_r1_a_rows_label_is_never_the_heading_of_the_sentence_after_it():
+    content = "UK costs at a glance\nVisa fee\n£558\nYou must also show living funds of £1,529 per month in London for up to 9 months.\n" + OPEN
+    text = wa.Text(content, "UK costs", "https://admizzeducation.com/uk")
+    units = wa.split_units(text)
+    funds = next(u for u in units if u.text.startswith("You must also show"))
+    assert "Visa fee" not in funds.heading and funds.heading != "Visa fee | £558"
+    k = units.index(funds)
+    v = wa.compose({"found": True, "sentences": [f"1.{k + 1}"]}, [text], [units], "How much money do I need to show for a UK visa?", [], "admizz-test", "Admizz Education")
+    assert "Visa fee" not in v.answer.split("You must also show")[0]          # never "Visa fee / You must also show living funds of £1,529"
+
+
+@pytest.mark.parametrize("question,line", [
+    ("How much is the UK student visa fee?", "Tuition fees at UK universities range from £12,000 to £25,000 per year, depending on the course."),
+    ("How much money do I need to show as funds for the UK?", "Tuition fees at UK universities range from £12,000 to £25,000 per year, depending on the course."),
+    ("How much is tuition for studying in the UK?", "Living costs in London are about £18,000 per year for a student in the UK."),
+    ("What IELTS score do I need for the UK?", "UK universities teach in the English language and have a language centre on campus."),
+    ("What documents do I need for the UK?", "A proof of address, a letter from your sponsor and two photos are handled at the UK office."),
+    ("When are the intakes in the UK?", "The term may change and the semester fees are paid by the UK student."),
+    ("What scholarships are there in the UK?", "UK universities give awards to staff and a merit list is published for the UK sports teams."),
+])
+def test_r1_an_amount_a_fee_or_a_loose_word_is_not_the_topic(question, line):
+    assert one(f"{FIRST}{line}\n{OPEN}", line[:15], question, title="Study in the UK").why == "wrong_topic"
+
+
+@pytest.mark.parametrize("question,line", [
+    ("How much is the UK student visa fee?", "A UK Student visa applied for from outside the UK costs £558."),
+    ("How much money do I need to show as funds for the UK?", "For living costs, UKVI requires you to show £1,529 per month in London for the UK."),
+    ("How much is tuition for studying in the UK?", "Tuition fees typically range from £10,000 to £25,000 per year at UK universities."),
+])
+def test_r1_the_right_line_for_those_topics_still_goes(question, line):
+    assert one(f"{FIRST}{line}\n{OPEN}", line[:15], question, title="Study in the UK").ok
+
+
+def test_r1_a_page_title_with_the_topic_word_does_not_make_an_off_topic_line_pass():
+    line = "You must hold adequate health insurance for your whole stay in Canada."
+    v = one(f"{FIRST}{line}\n{OPEN}", "You must hold", "How much is tuition for studying in Canada?", title="Tuition and fees in Canada")
+    assert v.why == "wrong_topic"
+
+
+def test_r1_the_page_title_is_still_used_for_the_documents_for_a_university_check():
+    page = "Documents for the student visa\nYou need your passport and offer letter for Australia."
+    assert one(page, "You need your passport", "What documents do I need to apply to a university in Australia?", title="Documents Required for a Student Visa").why == "wrong_topic"
+
+
+@pytest.mark.parametrize("text,stale", [
+    ("The fee is CAN$150 from September 1, 2025 and CAN$185 from September 1, 2026.", True),
+    ("The fee is CAN$150 from September 1, 2025, and CAN$185 by September 1, 2026.", True),
+    ("The fee is CAN$150 from September 1, 2025 - and CAN$185 from September 1, 2026.", True),
+    ("The fee is CAN$150 from September 1, 2025 until August 31, 2026.", False),
+    ("The fee is CAN$150 from September 1, 2025 to August 31, 2026.", False),
+    ("The fee is CAN$150 from September 1, 2025 through August 31, 2026.", False),
+    ("The fee is CAN$150 from September 1, 2025 – August 31, 2026.", False),
+])
+def test_r1_only_real_end_words_end_a_from_date(monkeypatch, text, stale):
+    monkeypatch.setattr(wa, "today", lambda: date(2027, 12, 1))
+    assert wa.is_stale_from(text) is stale
+
+
+def test_r1_when_picks_from_two_pages_are_dropped_the_kept_page_is_sent_whole_or_not_at_all():
+    a = wa.Text("Funds\nYou must deposit €11,904 per year in a blocked account for Germany.", "Blocked account", "https://admizzeducation.com/answers/de-blocked")
+    b = wa.Text("Funds\nYou must deposit €11,904 per year, so €992 a month, for Germany in a blocked account.\nIt releases the money slowly after you arrive in Germany.", "Guide", "https://admizzeducation.com/de-guide")
+    pages = [wa.split_units(a), wa.split_units(b)]
+    q = "How much money do I need in a blocked account for Germany?"
+    both = wa.compose({"found": True, "sentences": ["2.2", "2.3", "1.2"]}, [a, b], pages, q, [], "admizz-test", "Admizz Education")
+    assert both.ok and "You must deposit €11,904 per year, so €992 a month" in both.answer and "It releases the money slowly" in both.answer and a.content.split("\n")[1] not in both.answer
+    # the kept page's answer line is refused (wrong topic): nothing is sent, not even the dropped page's good line, and not the heading alone
+    c = wa.Text("Funds\nThe university library is open late during the exam season in Germany.", "Guide", "https://admizzeducation.com/de-guide")
+    refused = wa.compose({"found": True, "sentences": ["2.2", "2.2", "1.2"]}, [a, c], [wa.split_units(a), wa.split_units(c)], q, [], "admizz-test", "Admizz Education")
+    assert not refused.ok and refused.answer == "" and refused.why == "wrong_topic"
