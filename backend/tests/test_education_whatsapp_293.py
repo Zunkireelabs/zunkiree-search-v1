@@ -325,3 +325,25 @@ def test_r1_when_picks_from_two_pages_are_dropped_the_kept_page_is_sent_whole_or
     c = wa.Text("Funds\nThe university library is open late during the exam season in Germany.", "Guide", "https://admizzeducation.com/de-guide")
     refused = wa.compose({"found": True, "sentences": ["2.2", "2.2", "1.2"]}, [a, c], [wa.split_units(a), wa.split_units(c)], q, [], "admizz-test", "Admizz Education")
     assert not refused.ok and refused.answer == "" and refused.why == "wrong_topic"
+
+
+# --- review round 2 ---------------------------------------------------------------------------------------------------------------
+
+def test_r2_a_bare_visa_is_not_a_visa_fee():
+    q = "How much is the UK student visa fee?"
+    line = "For your visa you must show £1,529 per month in your bank account for nine months."
+    assert one(f"{FIRST}{line}\n{OPEN}", "For your visa", q, title="Study in the UK").why == "wrong_topic"
+    for ok in ("The UK student visa fee is £558 when you apply from outside the UK.", "The fee for the student visa is £558 in the UK.", "The Immigration Health Surcharge is £776 per year in the UK."):
+        assert one(f"{FIRST}{ok}\n{OPEN}", ok[:12], q, title="Study in the UK").ok
+
+
+def test_r2_a_work_hours_question_is_not_answered_with_the_post_study_route():
+    q = "How many hours can students work in the UK?"
+    after = "After your degree you can work in the UK for two years on the Graduate Route without a job offer."
+    assert one(f"{FIRST}{after}\n{OPEN}", "After your degree", q, title="Study in the UK").why == "wrong_topic"
+    right = "On a degree-level course you can usually work up to 20 hours per week during term time in the UK, and full-time during official holidays."
+    assert one(f"{FIRST}{right}\n{OPEN}", "On a degree-level", q, title="Study in the UK").ok
+    both = "During your studies you can work 20 hours per week in the UK, and after your degree the Graduate Route lets you stay and work."
+    assert one(f"{FIRST}{both}\n{OPEN}", "During your studies", q, title="Study in the UK").ok
+    # and the post-study question still gets the post-study line
+    assert one(f"{FIRST}{after}\n{OPEN}", "After your degree", "How long can I stay and work in the UK after I finish my studies?", title="Study in the UK").ok

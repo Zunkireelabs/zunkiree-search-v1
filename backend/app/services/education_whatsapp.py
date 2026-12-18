@@ -244,7 +244,7 @@ _TOPICS: list[tuple[str, re.Pattern, re.Pattern]] = [(name, re.compile(q, re.I),
     ("blocked", r"blocked account|sperrkonto", r"blocked account|sperrkonto|proof of funds|€\s?\d"),
     ("gs", r"genuine student|\bGTE\b|genuine temporary", r"genuine|\bGTE\b"),
     ("visa_cost", r"visa (?:application )?(?:fee|charge|cost)s?|(?:fee|cost) of (?:the |a )?(?:student )?visa|how much is the (?:\w+ )?(?:student )?visa\b|health surcharge|\bIHS\b",
-     r"\bvisa\b|surcharge|\bIHS\b|application (?:fee|charge)|immigration health"),
+     r"visa (?:application )?(?:fee|charge|cost)s?|(?:fee|charge|cost)s? (?:for|of) (?:the |a |your )?(?:student )?visa|surcharge|\bIHS\b|immigration health|application (?:fee|charge)|\bvisa\b[^.]{0,40}\bcosts?\b"),
     ("post_study", r"post[- ]?study|graduate (?:route|visa)|\bPGWP\b|\bOPT\b|temporary graduate|(?:stay|work|remain).{0,30}after (?:i |my |the )?(?:finish|complet|graduat|stud|degree)|after (?:my )?(?:studies|graduation|degree)",
      r"post[- ]?study|graduate (?:route|visa)|\bPGWP\b|post-graduation|\bOPT\b|subclass 485|temporary graduate|job.?seek|work (?:visa|permit|rights) after|(?:stay|work|remain).{0,40}after|after (?:your|the|their) (?:degree|studies|graduation|course)|\d+-month (?:post-study|graduate|work|visa)"),
     ("work", r"\bwork(?:ing)?\b|\bjobs?\b|part[- ]?time|employment", r"\bwork(?:ing|s|ed)?\b|\bjobs?\b|part-time|employ|\bOPT\b|\bCPT\b|Werkstudent|hours? (?:per|a) (?:week|fortnight)"),
@@ -277,6 +277,10 @@ def topic_mismatch(question: str, history: list[dict], seen: str, lines: list[st
     if topic:
         accept = next(rx for name, _q, rx in _TOPICS if name == topic)
         if not accept.search(seen):
+            return True
+        # a work-hours question is not answered with what happens AFTER the degree, unless the line also speaks of hours or term time
+        if topic == "work" and next(rx for name, _q, rx in _TOPICS if name == "post_study").search(seen) \
+                and not re.search(r"hours?\b|part-time|term time|during (?:your |their |the )?(?:studies|course|study|term)|on-campus|off campus|per (?:week|fortnight)", seen, re.I):
             return True
         # documents for a university (not a visa) must not be answered with the visa document list
         if topic == "documents" and re.search(r"universit|college|admission|apply to|application", question, re.I) and not re.search(r"visa|permit", question, re.I):
