@@ -563,3 +563,20 @@ def test_execute_refuses_an_approval_that_names_overrides_when_none_are_given(wo
     _approve(world, path, ids=world.pilot_ids)
     assert world.run("execute", factory=world.factory()) == 1
     assert "overrides file differs" in capsys.readouterr().out
+
+
+def test_a_stale_reviewed_page_is_reported_not_silently_dropped():
+    from app.services.education_page_dispositions import Disposition
+    manifest = {"pages": [{"id": "g", "content_class": "explanatory"}]}
+    ds = [Disposition("g", "ready", (), (pilot.STALE_NOTE,))]
+    for only in ([], ["g"]):
+        ids, problems = pilot.select_pilot(manifest, ds, only, False, ("g",))
+        assert ids == [] and any("published over a year ago" in p for p in problems)
+
+
+def test_the_real_probes_cover_every_page_of_the_seven_page_load():
+    from app.services.education_retrieval_check import load_probes
+    from app.services.education_sources import SOURCES_DIR
+    probes = load_probes(SOURCES_DIR / "admizz-test.probes.json")
+    for pid in ["ca-ielts", "us-visa-interview", "de-blocked-account", "de-blocked-account-guide", "au-guide", "de-guide", "us-guide"]:
+        assert len(probes.get(pid, [])) >= 2, pid

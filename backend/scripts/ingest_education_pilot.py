@@ -126,7 +126,7 @@ def select_pilot(manifest: dict, dispositions: list, only: list[str], include_da
     pilot = [d.page_id for d in dispositions if d.status == READY and classes.get(d.page_id) == "source_backed"]
     # pages a reviewer approved (overrides file) join whatever their class; a stale one is still refused
     stale = [f"{i}: published over a year ago; have Admizz confirm it is current before it is ingested" for i in reviewed
-             if i in only and STALE_NOTE in notes.get(i, ())]
+             if (not only or i in only) and STALE_NOTE in notes.get(i, ())]
     pilot += [i for i in reviewed if i not in pilot and STALE_NOTE not in notes.get(i, ()) and (not only or i in only)]
     if stale:
         return [], stale
