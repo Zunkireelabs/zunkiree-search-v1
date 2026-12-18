@@ -417,8 +417,12 @@ def test_sentences_stay_in_page_order():
 OTHER_PAGE = wa.Text("The library is open late in exam season.", "Student life", f"{HOST}/student-life")
 
 
-def test_sentences_from_two_pages_fail():
-    assert why(TWO, "1.1", "2.1", more=(OTHER_PAGE,)).why == "several_pages"
+def test_sentences_from_two_pages_send_one_page_only():
+    """EDGEX-293: the same fact is often on several pages; the picks of two pages are not refused any more, and never mixed: one page goes."""
+    v = why(TWO, "1.1", "2.1", more=(OTHER_PAGE,))
+    assert v.ok and v.answer == f"{FROM}\nStudy guide\nThe visa office opens in the morning." and len(v.sources) == 1
+    assert why(TWO, "1.1", "2.1", "1.3", more=(OTHER_PAGE,)).answer.count("visa office") == 2      # the page with more picks wins
+    assert why(TWO, "2.1", "1.1", "1.3", more=(OTHER_PAGE,)).answer == why(TWO, "1.1", "1.3", more=(OTHER_PAGE,)).answer
 
 
 def test_two_pieces_of_the_same_page_are_one_page():
@@ -827,7 +831,7 @@ def test_search_skips_the_rerank():
 
 
 @pytest.mark.parametrize("question,expected", [
-    ("what about Canada?", "What is the UK student visa fee? what about Canada?"),
+    ("what about Canada?", "What is Canada student visa fee?"),      # EDGEX-293 B: the previous question about the new country
     ("and the fee?", "What is the UK student visa fee? and the fee?"),
     ("How long does a Canadian study permit take to arrive by post?", "How long does a Canadian study permit take to arrive by post?"),
 ])
