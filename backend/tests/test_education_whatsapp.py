@@ -839,7 +839,7 @@ def test_search_skips_the_rerank():
 def test_a_short_follow_up_is_searched_with_the_previous_question(question, expected):
     history = [{"role": "user", "content": FEE_Q}, {"role": "assistant", "content": "The visa fee is GBP 558."}]
     _, rig = ask(question=question, history=history)
-    assert rig.search.call_args.kwargs["question"] == expected
+    assert rig.search.call_args_list[0].kwargs["question"] == expected        # the first search; a topic search may follow it
 
 
 def test_the_model_call_is_json_at_temperature_zero():
