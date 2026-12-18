@@ -478,3 +478,88 @@ def test_dated_pages_still_need_an_approval_and_do_not_build_services_without_it
     factory = world.factory()
     assert world.run("execute", "--include-dated", "--only", "english", factory=factory, approve=False) == 1
     assert factory.built == [] and world.fetcher.calls == []
+
+
+# --- EDGEX-296: a reviewer's overrides turn "review" pages into ready ---------------------------------------------------------------------------
+
+def _ov(world, page="guide", **kw):
+    doc = {page: {"status": "ready", "reviewed_by": "Priya", "reason": "university list checked", **kw}}
+    path = world.dir / "overrides.json"
+    path.write_text(json.dumps(doc))
+    world.probes.write_text(json.dumps({"probes": {p: [f"q1-{p}", f"q2-{p}"] for p in world.pilot_ids + [page]}}))
+    return path
+
+
+def _approve(world, path, ids=None, **kw):
+    doc = {"manifest_sha256": manifest_sha256(world.manifest), "site_id": "admizz-test", "approved_by": "Reviewer",
+           "page_ids": sorted(ids or world.pilot_ids + ["guide"]), "overrides_sha256": pilot.overrides_sha256(json.loads(path.read_text())), **kw}
+    world.approval.write_text(json.dumps(doc))
+
+
+def test_without_overrides_the_review_page_is_refused(world, capsys):
+    assert world.run("plan", "--only", "guide", factory=world.factory()) == 0
+    assert "not a pilot page" in capsys.readouterr().out
+
+
+def test_plan_with_overrides_lists_the_page_and_puts_the_overrides_hash_in_the_template(world, capsys):
+    path = _ov(world)
+    assert world.run("plan", "--overrides", str(path), factory=world.factory()) == 0
+    out = capsys.readouterr().out
+    assert "guide" in out and "reviewer-approved: guide by Priya: university list checked" in out
+    assert pilot.overrides_sha256(json.loads(path.read_text())) in out
+
+
+def test_override_for_a_source_backed_ready_page_is_refused(world, capsys):
+    assert world.run("plan", "--overrides", str(_ov(world, page="fee")), factory=world.factory()) == 1
+    assert "only a page in review can be overridden" in capsys.readouterr().out
+
+
+def test_override_for_an_unknown_page_or_without_reviewer_is_refused(world, capsys):
+    assert world.run("plan", "--overrides", str(_ov(world, page="nope")), factory=world.factory()) == 1
+    assert world.run("plan", "--overrides", str(_ov(world, reviewed_by="")), factory=world.factory()) == 1
+    assert "refused: override" in capsys.readouterr().out
+
+
+def test_unreadable_overrides_file_is_refused(world, capsys):
+    bad = world.dir / "bad.json"
+    bad.write_text("[1]")
+    assert world.run("plan", "--overrides", str(bad), factory=world.factory()) == 1
+    assert world.run("plan", "--overrides", str(world.dir / "missing.json"), factory=world.factory()) == 1
+
+
+def test_execute_with_overrides_runs_and_records_the_reviewer_in_the_report(world, tmp_path):
+    path = _ov(world)
+    _approve(world, path)
+    report = tmp_path / "report.json"
+    factory = world.factory()
+    code = world.run("execute", "--overrides", str(path), "--report", str(report), factory=factory)
+    doc = json.loads(report.read_text())
+    assert doc["overrides"] == [{"page_id": "guide", "reviewed_by": "Priya", "reason": "university list checked"}]
+    assert doc["overrides_sha256"] == pilot.overrides_sha256(json.loads(path.read_text()))
+    # code 4 = stored and verified, but the fake retrieval answers with the answer-page urls, not the guide's; stored is what matters here
+    stored = {p["page_id"]: p["action"] for p in doc["ingestion"]["pages"]}
+    assert code == 4 and stored["guide"] == "added"
+
+
+def test_execute_refuses_a_changed_overrides_file(world, capsys):
+    path = _ov(world)
+    _approve(world, path)
+    path.write_text(json.dumps({"guide": {"status": "ready", "reviewed_by": "Priya", "reason": "a different reason"}}))
+    factory = world.factory()
+    assert world.run("execute", "--overrides", str(path), factory=factory) == 1
+    assert "overrides file differs" in capsys.readouterr().out
+    assert factory.built == [] and world.fetcher.calls == []
+
+
+def test_execute_refuses_overrides_the_approval_does_not_name(world, capsys):
+    path = _ov(world)
+    world.write_approval(page_ids=sorted(world.pilot_ids + ["guide"]))             # an approval written without the overrides hash
+    assert world.run("execute", "--overrides", str(path), factory=world.factory()) == 1
+    assert "overrides file differs" in capsys.readouterr().out
+
+
+def test_execute_refuses_an_approval_that_names_overrides_when_none_are_given(world, capsys):
+    path = _ov(world)
+    _approve(world, path, ids=world.pilot_ids)
+    assert world.run("execute", factory=world.factory()) == 1
+    assert "overrides file differs" in capsys.readouterr().out
