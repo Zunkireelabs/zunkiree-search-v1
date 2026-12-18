@@ -34,7 +34,7 @@ from app.services.education_ingest_plan import DEFAULT_MAX_TOKENS, estimate_tota
 from app.services.education_page_dispositions import READY, apply_review_overrides, dispositions_for, load_manifest
 from app.services.education_page_extractor import extract_page
 from app.services.education_prepared_ingest import (
-    ALLOWED_TARGETS, ExecutionApproval, Target, check_approval, manifest_sha256, prepare_page, run_prepared_ingestion,
+    ALLOWED_TARGETS, VERIFY_WAIT_SECONDS, ExecutionApproval, Target, check_approval, manifest_sha256, prepare_page, run_prepared_ingestion,
 )
 from app.services.education_retrieval_check import load_probes, make_retrieval_check, pilot_probe_problems
 from app.services.education_sources import SOURCES_DIR, is_allowed_url
@@ -371,7 +371,7 @@ async def run(args, *, fetcher, real_factory, clock, sleep, today: date) -> int:
     async with real_factory(args.site, writes=writes) as real:
         report = await run_prepared_ingestion(pages, real.store, manifest=manifest, dispositions={d.page_id: d for d in dispositions}, target=real.target,
                                               mode="execute" if writes else "dry_run", approval=approval, resume=args.resume, order=ids,
-                                              max_tokens=args.max_tokens)
+                                              max_tokens=args.max_tokens, pause=sleep, verify_wait=VERIFY_WAIT_SECONDS)
         print_report(report)
         checks = []
         code = 0

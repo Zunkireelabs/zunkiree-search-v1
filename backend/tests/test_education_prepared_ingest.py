@@ -663,3 +663,44 @@ async def test_rehearsal_only_the_27_ready_pages_go_in_and_the_four_old_guides_w
     plan = await retire_confirmed_jobs(store, report=report2, candidates=candidates, approval=approval2, retrieval_check=_ok, pages=all_pages)
     assert plan.status == "planned" and [j["job_id"] for j in plan.jobs] == old_ids and not plan.executed
     assert all(j in store.jobs for j in old_ids)                                                # a plan deletes nothing
+
+
+# --- EDGEX-296: vectors can show up late; verify waits a bounded time before calling them missing ---------------------------------------------
+
+class LaggyStore(FakeStore):
+    """Vectors become visible only on the Nth verify (an eventually consistent fetch)."""
+    def __init__(self, visible_on):
+        super().__init__()
+        self.visible_on, self.verifies = visible_on, 0
+
+    async def verify_job(self, job_id, expected_chunks):
+        self.verifies += 1
+        j = self.jobs[job_id]
+        return Verification(rows=len(j["rows"]), vectors=len(j["rows"]) if self.verifies >= self.visible_on else 0)
+
+
+@pytest.mark.asyncio
+async def test_verify_waits_for_late_vectors():
+    naps = []
+    store = LaggyStore(visible_on=4)
+    report, _ = await _execute([_page("a", "a", n=2)], store, pause=naps.append, verify_wait=15.0)
+    assert report.status == "completed" and report.pages[0].action == "added"
+    assert naps == [2.5, 2.5, 2.5]                                    # three short waits, never real ones
+
+
+@pytest.mark.asyncio
+async def test_verify_gives_up_after_the_bounded_wait_and_cleans_up():
+    naps = []
+    store = LaggyStore(visible_on=10 ** 6)
+    report, _ = await _execute([_page("a", "a", n=2)], store, pause=naps.append, verify_wait=15.0)
+    assert report.pages[0].action == "failed" and "found 2 and 0" in report.pages[0].error
+    assert sum(naps) == 15.0 and store.jobs == {}                      # bounded, then cleaned up as before
+
+
+@pytest.mark.asyncio
+async def test_no_wait_when_nothing_is_missing_or_no_pause_is_given():
+    naps = []
+    report, _ = await _execute([_page("a", "a", n=2)], FakeStore(), pause=naps.append, verify_wait=15.0)
+    assert report.status == "completed" and naps == []
+    report, _ = await _execute([_page("a", "a", n=2)], LaggyStore(visible_on=10 ** 6))
+    assert report.pages[0].action == "failed"                          # default: no waiting at all
