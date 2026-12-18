@@ -19,6 +19,7 @@ Usage (from backend/): see docs/generative-ui/ADMIZZ-INGESTION-RUNBOOK.md
 """
 import argparse
 import asyncio
+import hashlib
 import json
 import sys
 import time
@@ -30,7 +31,7 @@ from types import SimpleNamespace
 from urllib.parse import urljoin
 
 from app.services.education_ingest_plan import DEFAULT_MAX_TOKENS, estimate_totals
-from app.services.education_page_dispositions import READY, dispositions_for, load_manifest
+from app.services.education_page_dispositions import READY, apply_review_overrides, dispositions_for, load_manifest
 from app.services.education_page_extractor import extract_page
 from app.services.education_prepared_ingest import (
     ALLOWED_TARGETS, ExecutionApproval, Target, check_approval, manifest_sha256, prepare_page, run_prepared_ingestion,
@@ -114,7 +115,8 @@ def fetch_html(url: str, fetcher, pacer, robots) -> tuple[str | None, str | None
 STALE_NOTE = "published_over_a_year_ago_check_freshness"
 
 
-def select_pilot(manifest: dict, dispositions: list, only: list[str], include_dated: bool = False) -> tuple[list[str], list[str]]:
+def select_pilot(manifest: dict, dispositions: list, only: list[str], include_dated: bool = False,
+                 reviewed: tuple = ()) -> tuple[list[str], list[str]]:
     """(ids, problems): the pages that are ready AND source-backed, optionally narrowed with --only; a page outside that set is refused.
 
     With include_dated, `dated` pages (ready, but no official source and no "checked" statement) may be added, and ONLY by naming each one with --only:
@@ -122,6 +124,12 @@ def select_pilot(manifest: dict, dispositions: list, only: list[str], include_da
     classes = {p["id"]: p.get("content_class") for p in manifest["pages"]}
     notes = {d.page_id: d.notes for d in dispositions}
     pilot = [d.page_id for d in dispositions if d.status == READY and classes.get(d.page_id) == "source_backed"]
+    # pages a reviewer approved (overrides file) join whatever their class; a stale one is still refused
+    stale = [f"{i}: published over a year ago; have Admizz confirm it is current before it is ingested" for i in reviewed
+             if (not only or i in only) and STALE_NOTE in notes.get(i, ())]
+    pilot += [i for i in reviewed if i not in pilot and STALE_NOTE not in notes.get(i, ()) and (not only or i in only)]
+    if stale:
+        return [], stale
     if include_dated:
         if not only:
             return [], ["--include-dated needs each dated page named with --only (dated pages are never selected by default)"]
@@ -137,6 +145,31 @@ def select_pilot(manifest: dict, dispositions: list, only: list[str], include_da
     return [i for i in pilot if i in only], problems
 
 
+def load_overrides(path: Path | None) -> dict:
+    """The reviewer's file: {page_id: {"status": "ready", "reviewed_by": ..., "reason": ...}}. Empty when no file is given."""
+    if not path:
+        return {}
+    try:
+        doc = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as e:
+        raise ValueError(f"overrides file unusable: {e}") from e
+    if not isinstance(doc, dict):
+        raise ValueError("overrides file unusable: expected an object {page_id: {status, reviewed_by, reason}}")
+    return doc
+
+
+def overrides_sha256(overrides: dict) -> str:
+    """'' when there are no overrides, so an approval written without them stays valid."""
+    return hashlib.sha256(json.dumps(overrides, sort_keys=True, ensure_ascii=False).encode()).hexdigest() if overrides else ""
+
+
+def approval_overrides_sha256(path: Path) -> str:
+    try:
+        return str(json.loads(Path(path).read_text()).get("overrides_sha256") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
 def load_approval(path: Path) -> ExecutionApproval:
     try:
         doc = json.loads(Path(path).read_text())
@@ -150,7 +183,7 @@ def load_approval(path: Path) -> ExecutionApproval:
         raise ValueError(f"approval file unusable: {e}") from e
 
 
-def print_plan(manifest: dict, entries: list[dict], probes: dict, problems: list[str], missing_hashes: list[str]) -> None:
+def print_plan(manifest: dict, entries: list[dict], probes: dict, problems: list[str], missing_hashes: list[str], overrides: dict | None = None) -> None:
     out(f"pilot pages ({len(entries)}): ready and source-backed, in ingestion order" if all(e.get("content_class") == "source_backed" for e in entries)
         else f"pilot pages ({len(entries)}): ready, in ingestion order; marked * have NO official source (dated, unverified)")
     for e in entries:
@@ -163,10 +196,16 @@ def print_plan(manifest: dict, entries: list[dict], probes: dict, problems: list
     if missing_hashes:
         out(f"  ! no content hash in the manifest for: {', '.join(missing_hashes)}. Preflight and execute need a manifest with content hashes: "
             "regenerate it with `python -m scripts.ingest_education_sources --manifest FILE`.")
+    reviewed = [e["id"] for e in entries if e["id"] in (overrides or {})]
+    for page_id in reviewed:
+        out(f"  reviewer-approved: {page_id} by {overrides[page_id]['reviewed_by']}: {overrides[page_id]['reason']}")
     out()
     out("approval file to create after you have reviewed this (a person fills in approved_by; nothing runs without it):")
-    out(json.dumps({"manifest_sha256": manifest_sha256(manifest), "site_id": "admizz-test", "approved_by": "<name of the person approving>",
-                    "page_ids": sorted(e["id"] for e in entries)}, indent=2))
+    template = {"manifest_sha256": manifest_sha256(manifest), "site_id": "admizz-test", "approved_by": "<name of the person approving>",
+                "page_ids": sorted(e["id"] for e in entries)}
+    if overrides:
+        template["overrides_sha256"] = overrides_sha256(overrides)
+    out(json.dumps(template, indent=2))
 
 
 def print_report(report) -> None:
@@ -180,12 +219,15 @@ def print_report(report) -> None:
             out(f"      other jobs for the same url (left untouched): {', '.join(p.other_job_ids)}")
 
 
-def report_json(report, checks, pages: dict, manifest_hash: str, site_id: str) -> dict:
+def report_json(report, checks, pages: dict, manifest_hash: str, site_id: str, overrides: dict | None = None) -> dict:
     def page(p):
         prepared = pages.get(p.page_id)
         return {"page_id": p.page_id, "state": p.state, "action": p.action, "job_id": p.job_id, "rows": p.rows, "vectors": p.vectors, "error": p.error,
                 "other_job_ids": p.other_job_ids, "canonical_url": prepared.canonical_url if prepared else None, "chunks": len(prepared.chunks) if prepared else 0}
     return {"manifest_sha256": manifest_hash, "site_id": site_id,
+            "overrides_sha256": overrides_sha256(overrides or {}),
+            "overrides": [{"page_id": i, "reviewed_by": o.get("reviewed_by"), "reason": o.get("reason")} for i, o in sorted((overrides or {}).items())
+                          if i in pages],
             "ingestion": {"mode": report.mode, "status": report.status, "problems": report.problems,
                           "estimate": {k: v for k, v in report.estimate.items() if k != "note"}, "pages": [page(p) for p in report.pages]},
             "retrieval": [{"page_id": c.page_id, "passed": c.passed, "results": [{"question": r.question, "found": r.found, "rank": r.rank,
@@ -253,14 +295,24 @@ async def run(args, *, fetcher, real_factory, clock, sleep, today: date) -> int:
         out(f"refused: {e}")
         return 1
     dispositions = dispositions_for(manifest, today=today)
-    ids, problems = select_pilot(manifest, dispositions, args.only, args.include_dated)
+    try:
+        overrides = load_overrides(args.overrides)
+    except ValueError as e:
+        out(f"refused: {e}")
+        return 1
+    dispositions, override_problems = apply_review_overrides(dispositions, overrides)
+    if override_problems:
+        for problem in override_problems:
+            out(f"refused: override: {problem}")
+        return 1
+    ids, problems = select_pilot(manifest, dispositions, args.only, args.include_dated, tuple(overrides))
     entries = {p["id"]: p for p in manifest["pages"]}
     chosen = [entries[i] for i in ids]
     missing_hashes = [e["id"] for e in chosen if not e.get("content_sha256")]
     problems += pilot_probe_problems([SimpleNamespace(id=e["id"]) for e in chosen], probes)
 
     if args.mode == "plan":
-        print_plan(manifest, chosen, probes, problems, missing_hashes)
+        print_plan(manifest, chosen, probes, problems, missing_hashes, {i: o for i, o in overrides.items() if i in ids})
         return 0
     if problems or missing_hashes:
         for problem in problems:
@@ -280,6 +332,9 @@ async def run(args, *, fetcher, real_factory, clock, sleep, today: date) -> int:
             out(f"refused: {e}")
             return 1
         issues = check_approval(approval, manifest, [SimpleNamespace(id=i) for i in ids], Target(args.site, uuid.UUID(int=0), args.site))
+        used = {i: o for i, o in overrides.items() if i in ids}
+        if approval_overrides_sha256(args.approval_file) != overrides_sha256(used):
+            issues.append("the overrides file differs from the one the approval was given for (or the approval names none)")
         if approval.confirmed_retire_job_ids:
             issues.append("this command never retires old jobs; retirement is a separate, later step (remove confirmed_retire_job_ids)")
         if issues:
@@ -343,7 +398,8 @@ async def run(args, *, fetcher, real_factory, clock, sleep, today: date) -> int:
                 else:
                     out("every probe question found its page. A person should still read the answers before any old job is retired.")
         if args.report:
-            Path(args.report).write_text(json.dumps(report_json(report, checks, {p.id: p for p in pages}, manifest_sha256(manifest), args.site),
+            Path(args.report).write_text(json.dumps(report_json(report, checks, {p.id: p for p in pages}, manifest_sha256(manifest), args.site,
+                                                    {i: o for i, o in overrides.items() if i in ids}),
                                                     indent=2, ensure_ascii=False) + "\n")
         return code
 
@@ -356,6 +412,7 @@ def main(argv: list[str] | None = None, *, fetcher=None, real_factory=None, cloc
     parser.add_argument("--site", default="admizz-test", help="only admizz-test is allowed")
     parser.add_argument("--only", action="append", default=[], help="narrow the pilot to this page id (repeatable)")
     parser.add_argument("--include-dated", action="store_true", help="also allow DATED pages (no official source), each named with --only; they stay unverified")
+    parser.add_argument("--overrides", type=Path, help="plan/preflight/execute: JSON {page_id: {status: ready, reviewed_by, reason}} turning REVIEW pages into ready")
     parser.add_argument("--approval-file", type=Path, help="execute only: the approval JSON")
     parser.add_argument("--resume", action="store_true", help="execute only: clean and rewrite a page a crashed run left half-written")
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="refuse a plan larger than this many embedding tokens")

@@ -40,7 +40,8 @@ def test_the_shipped_probes_cover_every_pilot_page_with_questions_only():
     assert set(probes) == {"uk-visa-fee", "uk-visa-bank-balance", "uk-visa-english", "uk-visa-processing", "uk-tb-test",
                            "us-visa-interview", "au-cost", "ca-visa-pal", "ca-cost",
                            "uk-cost", "uk-scholarships", "uk-gpa", "uk-intakes", "ca-permit-cap", "de-blocked-account", "de-cost",
-                           "de-blocked-account-guide", "ielts-vs-pte", "scholarships-top-15", "visa-documents"}
+                           "de-blocked-account-guide", "ielts-vs-pte", "scholarships-top-15", "visa-documents",
+                           "ca-ielts", "au-guide", "de-guide", "us-guide"}
     assert all(2 <= len(qs) <= 5 for qs in probes.values())
     assert all(q.strip() and len(q) <= 200 for qs in probes.values() for q in qs)
     # questions, not statements of fact: no figure or currency is baked into a probe
