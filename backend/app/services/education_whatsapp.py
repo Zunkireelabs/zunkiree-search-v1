@@ -223,11 +223,99 @@ def _on_site(url: str, host: str) -> bool:
             and parts.hostname in (host, f"www.{host}"))
 
 
+def _country_mention(text: str) -> tuple[int, int, str] | None:
+    """(start, end, country id) of the first country named in the text, by the same name lists countries_in() uses."""
+    best = None
+    for cid, names in _MORE_COUNTRIES.items():
+        for n in names:
+            if not n.isascii() or n in ("us", "u s", "u k", "u s a"):
+                continue
+            m = re.search(rf"(?<![\w]){re.escape(n)}(?![\w])", text, re.I)
+            if m and (best is None or m.start() < best[0]):
+                best = (m.start(), m.end(), cid)
+    caps = re.search(r"(?<![A-Za-z])(?:US|U\.S\.|USA)(?![A-Za-z])", text)
+    if caps and (best is None or caps.start() < best[0]):
+        best = (caps.start(), caps.end(), "us")
+    return best
+
+
+# What a question is about, and the words a sent answer must show to be about it. The order matters: the first match wins.
+_TOPICS: list[tuple[str, re.Pattern, re.Pattern]] = [(name, re.compile(q, re.I), re.compile(a, re.I)) for name, q, a in [
+    ("blocked", r"blocked account|sperrkonto", r"blocked account|sperrkonto|proof of funds|€\s?\d"),
+    ("gs", r"genuine student|\bGTE\b|genuine temporary", r"genuine|\bGTE\b"),
+    ("visa_cost", r"visa (?:application )?(?:fee|charge|cost)s?|(?:fee|cost) of (?:the |a )?(?:student )?visa|how much is the (?:\w+ )?(?:student )?visa\b|health surcharge|\bIHS\b",
+     r"visa (?:application )?(?:fee|charge|cost)s?|(?:fee|charge|cost)s? (?:for|of) (?:the |a |your )?(?:student )?visa|surcharge|\bIHS\b|immigration health|application (?:fee|charge)|\bvisa\b[^.]{0,40}\bcosts?\b"),
+    ("post_study", r"post[- ]?study|graduate (?:route|visa)|\bPGWP\b|\bOPT\b|temporary graduate|(?:stay|work|remain).{0,30}after (?:i |my |the )?(?:finish|complet|graduat|stud|degree)|after (?:my )?(?:studies|graduation|degree)",
+     r"post[- ]?study|graduate (?:route|visa)|\bPGWP\b|post-graduation|\bOPT\b|subclass 485|temporary graduate|job.?seek|work (?:visa|permit|rights) after|(?:stay|work|remain).{0,40}after|after (?:your|the|their) (?:degree|studies|graduation|course)|\d+-month (?:post-study|graduate|work|visa)"),
+    ("work", r"\bwork(?:ing)?\b|\bjobs?\b|part[- ]?time|employment", r"\bwork(?:ing|s|ed)?\b|\bjobs?\b|part-time|employ|\bOPT\b|\bCPT\b|Werkstudent|hours? (?:per|a) (?:week|fortnight)"),
+    ("english", r"IELTS|\bPTE\b|TOEFL|Duolingo|english (?:score|test|requirement|level|proficiency)|CEFR", r"IELTS|\bPTE\b|TOEFL|Duolingo|CEFR|English (?:language )?(?:test|score|proficiency|requirement|level)|language (?:test|proficiency|requirement)|TestDaF|\bDSH\b|Goethe"),
+    ("scholarship", r"scholarship|bursar|financial aid|funding", r"scholarship|bursar|stipend|assistantship|fully funded|financial aid"),
+    ("dependants", r"\b(?:wife|husband|spouse|partner|dependants?|dependents?|children|kids)\b|bring my family", r"dependants?|dependents?|spouse|partner|wife|husband|children|family|\bF-2\b"),
+    ("documents", r"documents?|paperwork|checklist", r"document|passport|transcript|\bSOP\b|statement of purpose|letters? of recommendation|certificate|checklist|\bCoE\b|I-20|bank statement"),
+    ("intake", r"intakes?|when (?:should|can|do|to) (?:i )?apply|deadlines?", r"intake|\bSeptember\b|\bJanuary\b|\bFebruary\b|\bOctober\b|deadline|apply (?:early|\d+ months)|months before"),
+    ("gap", r"study gap|gap year|gap in", r"\bgaps?\b"),
+    ("funds", r"how much money|funds? (?:do i|to show|required)|bank balance|proof of funds", r"\bfunds?\b|\bbank\b|balance|maintenance|savings|living (?:costs?|expenses)|show.{0,30}money|money.{0,30}show|\bshow\b.{0,40}(?:£|\$|€|AUD|CAD|CAN\$)\s?\d|blocked account|proof of"),
+    ("tuition", r"tuition|(?:cost|fees?) (?:of|for) (?:studying|study)|how much (?:does it cost|is it) to study|study(?:ing)? (?:costs?|fees)", r"tuition|(?:study|studying) (?:costs?|fees)|course fees?|(?:fees|costs?) (?:of|for) (?:the )?(?:course|degree|program)"),
+    ("courses", r"\bnursing\b|\bcourses?\b|\bprograms?\b|which subjects", r"course|program|nursing|degree|computer|engineering|subject|major|\bIT\b"),
+]]
+
+
+_STOP = set("""tell about this that what which when where does have with from your there their would could should study studying student students need want know
+much many long please give more also like just then than some into them they been were will page says said help abroad nepal nepali nepalese admizz education
+website information details""".split())
+
+
+def _country_words() -> set[str]:
+    return {w for words in _MORE_COUNTRIES.values() for w in words if " " not in w} | {"australia", "canada", "germany", "america", "united", "kingdom", "britain", "england", "states"}
+
+
+def topic_mismatch(question: str, history: list[dict], seen: str, lines: list[str], titles: list[str]) -> bool:
+    """True when what is about to be sent is not about what was asked: a scholarships question answered with the visa funds, a work
+    question answered with the cost of living. The topic word (or a close form) must be in a sent line, its heading or the page title.
+    A question whose topic we do not know must share a word of its own with the answer; if it has no such word, there is nothing to check."""
+    topic = question_topic(question, history)
+    if topic:
+        accept = next(rx for name, _q, rx in _TOPICS if name == topic)
+        if not accept.search(seen):
+            return True
+        # a work-hours question is not answered with what happens AFTER the degree, unless the line also speaks of hours or term time
+        if topic == "work" and next(rx for name, _q, rx in _TOPICS if name == "post_study").search(seen) \
+                and not re.search(r"hours?\b|part-time|term time|during (?:your |their |the )?(?:studies|course|study|term)|on-campus|off campus|per (?:week|fortnight)", seen, re.I):
+            return True
+        # documents for a university (not a visa) must not be answered with the visa document list
+        if topic == "documents" and re.search(r"universit|college|admission|apply to|application", question, re.I) and not re.search(r"visa|permit", question, re.I):
+            if re.search(r"\bvisa\b|biometric|\bGTE\b|\bGS statement\b|\bCoE\b|DS-160|SEVIS", "\n".join([*lines, *titles]), re.I):
+                return True
+        return False
+    words = [w[:5] for w in _plain(question).split() if len(w) >= 4 and w not in _STOP and w not in _country_words()]
+    return len(words) >= 2 and not any(w in _plain(seen) for w in words)
+
+
+def question_topic(question: str, history: list[dict] | None = None) -> str | None:
+    """The topic of the question; a follow-up with no topic of its own ("and Australia?") has its previous question's."""
+    for name, rx, _ in _TOPICS:
+        if rx.search(question):
+            return name
+    previous = previous_question(history or [])
+    if previous and (len(_plain(question).split()) <= 4 or re.match(r"^(what about|how about|and |aba |ani )", _plain(question))):
+        for name, rx, _ in _TOPICS:
+            if rx.search(previous):
+                return name
+    return None
+
+
 def search_text(question: str, history: list[dict]) -> str:
-    """A short follow-up ("what about Canada?") is searched together with the student's previous question."""
+    """A short follow-up ("what about Canada?") is searched as the previous question about the new country, not as both together:
+    "What IELTS score do I need for the UK?" + "what about Canada?" searches "What IELTS score do I need for Canada?"."""
     previous = previous_question(history)
     t = _plain(question)
     if previous and (len(t.split()) <= 4 or re.match(r"^(what about|how about|and |aba |ani )", t)):
+        new, old = _country_mention(question), _country_mention(previous)
+        if new and old and not any(rx.search(question) for _n, rx, _a in _TOPICS):
+            start = old[0]
+            if previous[:start].lower().endswith("the ") and new[2] not in ("uk", "us", "netherlands"):
+                start -= 4
+            return f"{previous[:start]}{question[new[0]:new[1]]}{previous[old[1]:]}"
         return f"{previous} {question}"
     return question
 
@@ -258,7 +346,7 @@ async def find_texts(db, customer, config, site_id: str, query_text: str) -> lis
 @dataclass(frozen=True)
 class Unit:
     text: str            # exactly as on the page, extra spaces removed
-    kind: str            # "sentence" | "question" | "item" (a list line) | "heading" | "line" (anything else) | "cut"
+    kind: str            # "sentence" | "question" | "item" (a list line) | "point" (a list line that is a whole labelled statement) | "heading" | "line" | "cut"
                          # | "fact" (a row of a table or stat box) | "listhead" (the heading of a plain list)
     heading: str         # what stands above it: the nearest heading, or the question it answers
     para: int = 0        # which paragraph (line of the page) it is in
@@ -272,7 +360,7 @@ class Unit:
     def pickable(self) -> bool:
         if self.kind == "fact":
             return len(_plain(self.text).split()) >= 3
-        return self.kind in ("sentence", "listhead") and len(_plain(self.text).split()) >= MIN_SENTENCE_WORDS - (2 if self.kind == "listhead" else 0)
+        return self.kind in ("sentence", "listhead", "point") and len(_plain(self.text).split()) >= MIN_SENTENCE_WORDS - (2 if self.kind == "listhead" else 0)
 
 
 _ABBREVIATIONS = {
@@ -343,7 +431,7 @@ def _ends_properly(piece: str) -> bool:
 # that can be told apart safely; anything doubtful stays as it was (not pickable).
 
 # one figure: a range ("2.4–2.8", "50–60%+"), a percentage, a decimal ("3.2+") or "3+". A bare number ("2027", "+2") is not one.
-_VALUE = re.compile(r"\d+(?:\.\d+)?\s*[–-]\s*\d+(?:\.\d+)?\s*%?\+?|\d+(?:\.\d+)?\s*%\+?|\d+\.\d+\+?|\d+\+")
+_VALUE = re.compile(r"\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|\d+(?:\.\d+)?\s*[–-]\s*\d+(?:\.\d+)?\s*%?\+?|\d+(?:\.\d+)?\s*%\+?|\d+\.\d+\+?|\d+\+")
 _BUTTON = re.compile(r"(?:→|->)\s*$")
 _FUNCTION_ENDINGS = {"the", "of", "a", "an", "and", "or", "to", "in", "for", "at", "by", "with", "from", "on", "as", "is", "are", "your", "our", "their", "its", "if", "that"}
 _NAMES = {"nepal", "nepali", "admizz", "education", "university", "universities", "college", "government", "embassy", "office", "council", "department",
@@ -386,7 +474,8 @@ def _bare_fact_candidate(line: str) -> bool:
     label = re.sub(_UNIT_FIG, " ", re.sub(_AMOUNT, " ", line))
     if len(re.findall(r"[^\W\d_]{2,}", label)) < 2:
         return False
-    if not (_AMOUNT.search(line) or _SCORE.search(line) or _UNIT_FIG.search(line)):
+    core = re.sub(r"\([^)]*\)", " ", line)         # "(1 year, approx. after scholarship)" is a qualifier: the figure must be outside it
+    if not (_AMOUNT.search(core) or _SCORE.search(core) or _UNIT_FIG.search(core)):
         return False
     return _figure_count(line) <= 1 and len(_VALUE.findall(re.sub(r"\([^)]*\)", "", line))) <= 1 + (1 if _AMOUNT.search(line) else 0)
 
@@ -403,6 +492,27 @@ def _value_like(line: str) -> bool:
 
 def _label_like(line: str) -> bool:
     return not _value_like(line) and not re.search(r"\d", re.sub(r"\([^)]*\)", "", line))
+
+
+_AMOUNT_ONLY = re.compile(rf"^{_CUR}\s?\d[\d,]*(?:\.\d+)?(?:\s?(?:lakhs?|k))?$", re.I)
+
+
+def _label_amounts(lines: list[str]) -> list[str]:
+    """A label on one line and its amount, with a currency, alone on the next ("Visa fee" / "£558", as a cost table is stored), become
+    "Visa fee | £558". A figure with no currency after it (the second, converted column) is left out: it would have no unit."""
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        outside = re.sub(r"\([^)]*\)", " ", line)
+        if (i + 1 < len(lines) and _plain_short(line) and len(re.findall(r"[^\W\d_]{2,}", outside)) >= 2 and not re.search(r"\d", outside)
+                and _AMOUNT_ONLY.match(lines[i + 1]) and line.casefold().rstrip(":") not in _GENERIC_HEADINGS | _GENERIC_LIST_HEADS):
+            out.append(f"{line} | {lines[i + 1]}")
+            i += 2
+            continue
+        out.append(line)
+        i += 1
+    return out
 
 
 def _cells_to_rows(lines: list[str]) -> list[str]:
@@ -507,7 +617,7 @@ def _plain_lists(lines: list[str], claimed: set[int], page_title: str = "") -> s
         while j < len(lines) and j not in claimed and _plain_short(lines[j]) and _looks_like_a_heading(lines[j]):
             j += 1
         run = lines[i:j]
-        under_a_heading = i == 0 or not lines[i - 1] or _PATH in lines[i - 1] or lines[i - 1].rstrip().endswith(":")
+        under_a_heading = i == 0 or not lines[i - 1] or _PATH in lines[i - 1]      # under a "...:" sentence they are that sentence's items
         if (j - i >= 3 and under_a_heading and not any(_CONTACT.search(x) or re.search(r"\d", x) for x in run)
                 and not _is_junk(run[0], page_title) and run[0].casefold().rstrip(":") not in _GENERIC_LIST_HEADS
                 and all(len(x.split()) <= 10 for x in run)):
@@ -552,6 +662,13 @@ def _unglue(piece: str, lower_words: frozenset = frozenset()) -> list[str]:
     return [piece]
 
 
+def _is_point(line: str) -> bool:
+    """A bullet that says something complete on its own: a label, a colon, then whole sentences ("Dependants: only research degree
+    students can bring them. GOV.UK lists…"). Anything shorter, or that points back, is just a list line."""
+    return (len(line.split()) >= 8 and _ends_properly(line) and bool(re.match(r"^[A-Z][^.:?!]{1,40}:\s", line)) and "?" not in line
+            and not _POINTS_BACK.match(line) and bool(re.search(r"[.!]\s+\S", line) or line.count(" ") >= 8))
+
+
 def split_units(text: Text) -> list[Unit]:
     # A line that continues in lower case is the same sentence, wrapped. Blank lines end lists and paragraphs.
     lines: list[str] = []
@@ -566,7 +683,7 @@ def split_units(text: Text) -> list[Unit]:
             lines.append(line)
 
     lower_words = frozenset(w for w in re.findall(r"[^\W\d_]+", text.content) if w.islower())
-    lines = _cells_to_rows(lines)
+    lines = _cells_to_rows(_label_amounts(lines))
     facts = _fact_rows(lines, text.title)
     claimed: set[int] = set()
     for k in facts:                            # the whole run around a table or box, so nothing in it is taken for a list
@@ -637,7 +754,7 @@ def split_units(text: Text) -> list[Unit]:
         # A bulleted list ends at the first line without a bullet. A plain list runs to the next blank line, full stops and all:
         # ending it early would send a list with items missing.
         if bullet or (in_list and not bulleted):
-            units.append(Unit(line, "item", heading, para))
+            units.append(Unit(line, "point" if _is_point(line) else "item", heading, para))
             continue
         in_list = False
         for piece in (p for raw_piece in _split_line(line) for p in _unglue(raw_piece, lower_words)):
@@ -775,7 +892,7 @@ _NEVER_REPEAT = {
     "promise": re.compile(r"\b(counsell?or|advis[eo]r|team|we|someone|staff|admizz)\b.{0,25}\b(will|ll|shall)\b.{0,25}\b(call|contact|reach|get back|message|email|phone|ring|follow up)"
                           r"|\b(call|contact|message|reach) you (shortly|soon|back|within)\b|(फोन|सम्पर्क|कल) गर्ने", re.I),
     "myth": re.compile(r"\b(myths?|misconceptions?)\b", re.I),
-    "someone_elses_words": re.compile(r"^(myth|misconception|false|rumou?r)\b|(?<![\w.])(I|I'm|I've|my)(?![\w.])", re.I),
+    "someone_elses_words": re.compile(r"^(myth|misconception|false|rumou?r)\b|(?<![\w.])(I|I'm|I've|my)(?![\w.]|-\d)", re.I),      # "Form I-20", "I-901", "I-983" are form numbers, not a person
 }
 _NEGATING_HEADING = re.compile(r"\b(not|never|don'?t|cannot|can'?t|avoid|mistakes?)\b", re.I)
 _YEAR = re.compile(r"(?<![\d,.£$€])(19[5-9]\d|20\d\d)(?![\d]|[,.]\d)")
@@ -815,7 +932,7 @@ def _countries_above(units: list[Unit], k: int, site_id: str) -> set[str]:
 def _list_after(units: list[Unit], i: int) -> list[Unit]:
     items = []
     for unit in units[i + 1:]:
-        if unit.kind != "item":
+        if unit.kind not in ("item", "point"):
             break
         items.append(unit)
     return items
@@ -877,6 +994,28 @@ def _has_live_start(text: str) -> bool:
     return any(re.search(r"(?:from|after|since|starting|beginning|on or after)$", text[max(0, start - 30):start].lower().rstrip(" ,")) for start, _e, _d in _dates_in(text))
 
 
+def _is_end_date(text: str, start: int) -> bool:
+    """Is the date at `start` the end of a range? Only the end words (until, through, till, before, ending, expires, "to <date>"), or a
+    dash straight after another year ("1 September 2025 – 31 August 2026"). "and" and "by" do not end anything."""
+    before = text[max(0, start - 30):start].lower().rstrip(" ,")
+    return bool(re.search(r"(?:until|through|till|before|ending|expires?|expired|to)$", before) or re.search(r"\d{4}\s*[–-]$", before))
+
+
+def is_stale_from(text: str) -> bool:
+    """An amount that applies "from <date>" with no end date is current for a year; after that nobody has confirmed it. The page may
+    have changed, so it goes to a person. (names_an_old_year lets an old year pass when a "from <date>" is in the text; this is the limit.)"""
+    if not _AMOUNT.search(text):
+        return False
+    dates = _dates_in(text)
+    for start, _end, d in dates:
+        if not re.search(r"(?:from|after|since|starting|beginning|on or after)$", text[max(0, start - 30):start].lower().rstrip(" ,")):
+            continue
+        ended_later = any(s2 > start and _is_end_date(text, s2) for s2, _e2, _d2 in dates)
+        if not ended_later and (today() - d).days > 365:
+            return True
+    return False
+
+
 def has_expired(text: str) -> bool:
     """True when every date range in the text has ended before today and nothing in it starts or runs on: an old figure, not a current one."""
     ends, live = [], False
@@ -920,7 +1059,7 @@ def _pair_with(units: list[Unit], i: int) -> set[int] | None:
     changes = bool(_CHANGE.search(units[i].full))
     out: set[int] = set()
     for j, other in enumerate(units):
-        if j == i or other.kind not in ("sentence", "fact", "item") or not _AMOUNT.search(other.full):
+        if j == i or other.kind not in ("sentence", "fact", "item", "point") or not _AMOUNT.search(other.full):
             continue
         theirs = amount_keys(other.full)
         near = abs(j - i) <= 3 and other.heading == units[i].heading
@@ -953,11 +1092,15 @@ def _caveats_of(units: list[Unit], i: int) -> set[int]:
 
 _CONTACT_OR_SALES = re.compile(
     r"\b(?:free\s+(?:no[- ]commitment\s+)?(?:consultations?|counsell?ing|advice|guidance|session|call|assessment|help)|consultations?|book\s+(?:a|an|your)\s+(?:free\s+)?(?:consult\w*|counsell?\w*|call|session|slot|demo|meeting|appointment)"
-    r"|book\s+(?:now|today|free)|call\s+us|reach\s+out|visit\s+our\s+office|apply\s+now|contact\s+us|whatsapp\s+us|get\s+started|talk\s+to\s+(?:a|our)\s+(?:counsell?or|advis[eo]r|expert)|speak\s+to\s+(?:a|our)\s+(?:counsell?or|advis[eo]r|expert))\b", re.I)
+    r"|book\s+(?:now|today|free)|call\s+us|reach\s+out|visit\s+our\s+office|apply\s+now|contact\s+us|whatsapp\s+us|get\s+started|(?:at|in|visit|to)\s+our\s+offices?|talk\s+to\s+(?:a|our)\s+(?:counsell?or|advis[eo]r|expert)|speak\s+to\s+(?:a|our)\s+(?:counsell?or|advis[eo]r|expert))\b", re.I)
 _POINTS_ELSEWHERE = re.compile(
     r"^(?:below|above)\b|\b(?:below|above)\s*[.:;,)]?\s*$|\b(?:listed|shown|given|mentioned|described|outlined|detailed|noted|see|steps|table|list|ranges?|figures|breakdown|information|details|sections?)\s+(?:below|above)\b"
     r"|\bsee\s+(?:the|our|more|here|also|below|above|full)\b|\bthis\s+(?:page|guide|post|article|table|chart|image|graph|infographic)\b|\bhere\s+(?:is|are)\b|\bclick\b|\b(?:the|our)\s+link\b|\bread\s+more\b", re.I)
-_EXAMPLE = re.compile(r"\b(?:assum(?:es|ed|ing)|for example|for instance|e\.g\.|sample|illustrative|hypothetical)\b", re.I)
+_EXAMPLE = re.compile(
+    r"\b(?:assum(?:es|ed|ing)|for example|for instance|sample|illustrative|hypothetical)\b|\be\.g\.(?!\w)"
+    # a worked sum: "For a £14,000 annual tuition, the tax is £420", "If your tuition is £20,000, you pay…", "on a £30,000 loan, the interest is…"
+    r"|\b(?:for|on|with|at) an? (?:annual |yearly |monthly |total )?" + _CUR + r"\s?\d[\d,]*(?:\.\d+)?(?:\s?(?:lakhs?|k))?(?: [a-z-]+){0,3} (?:tuition|fees?|loans?|salary|income|budget|course|degree|balance|deposit)\b"
+    r"|\bif (?:your|the|a) (?:\w+ ){0,2}(?:tuition|fees?|income|salary|loan|budget|balance|deposit) (?:is|are|was|were|costs?|of)\b", re.I)
 _EUROPEAN = {"de", "uk", "france", "netherlands", "ireland", "finland", "denmark", "sweden", "norway", "italy", "spain", "poland", "switzerland", "austria",
              "hungary", "latvia", "lithuania", "malta", "cyprus", "europe"}
 
@@ -975,7 +1118,7 @@ def unsafe_line(line: str, kind: str) -> str | None:
     return None
 
 
-_STATED = ("sentence", "fact", "listhead")      # what the page itself states: checked for country, old years and negating headings
+_STATED = ("sentence", "fact", "listhead", "point")      # what the page itself states: checked for country, old years and negating headings
 
 
 def with_its_numbers(units: list[Unit], i: int) -> list[int] | None:
@@ -1065,6 +1208,7 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
         return Verdict(False, "bad_count")
 
     chosen: dict[int, set[int]] = {}
+    picked_from: list[int] = []
     for raw in ids:
         match = re.fullmatch(r"(\d{1,2})\.(\d{1,4})", raw) if isinstance(raw, str) else None
         if not match:
@@ -1080,13 +1224,30 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
             if unit.kind == "sentence" and not unit.text.endswith(":") and _POINTS_FORWARD.search(unit.text) and k + 1 not in context:
                 return Verdict(False, "points_at_something_not_sent")
         chosen.setdefault(t, set()).update(context)
+        picked_from.append(t)
+
+    asked = countries_in(question, site_id)
+    if not asked and search_text(question, history) != question:
+        asked = countries_in(previous_question(history), site_id)
+
+    # The same fact is often on several pages. When the picks span pages, only ONE page is sent (the one with the most picks, the first
+    # on a tie; two pages only for a question about two countries): amounts of two pages are never mixed.
+    allowed_pages = 2 if len(asked) == 2 else 1
+    page_urls = list(dict.fromkeys(texts[t].url for t in picked_from))
+    if len(page_urls) > allowed_pages:
+        votes = {u: sum(1 for t in picked_from if texts[t].url == u) for u in page_urls}
+        keep = sorted(page_urls, key=lambda u: (-votes[u], page_urls.index(u)))[:allowed_pages]
+        chosen = {t: idx for t, idx in chosen.items() if texts[t].url in keep}
 
     for t, indexes in chosen.items():
         sent_units = [pages[t][k] for k in sorted(indexes)]
-        if any(u.kind not in ("sentence", "question", "item", "fact", "listhead") for u in sent_units):
+        if any(u.kind not in ("sentence", "question", "item", "fact", "listhead", "point") for u in sent_units):
             return Verdict(False, "needs_missing_sentence")        # a stat, a cut piece or a bare line is never sent
-        if has_expired(" ".join(u.full for u in sent_units if u.kind in ("sentence", "fact", "item"))):
+        joined = " ".join(u.full for u in sent_units if u.kind in ("sentence", "fact", "item", "point"))
+        if has_expired(joined):
             return Verdict(False, "expired")
+        if is_stale_from(joined):
+            return Verdict(False, "stale")
         for u in sent_units:
             bad = unsafe_line(u.full, u.kind)
             if bad:
@@ -1095,13 +1256,7 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
             if u.kind == "sentence" and len(_plain(u.text).split()) < MIN_SENTENCE_WORDS and not (_path_parts(u.heading)[-1:] or [""])[0].endswith("?"):
                 return Verdict(False, "too_short")
 
-    asked = countries_in(question, site_id)
-    if not asked and search_text(question, history) != question:
-        asked = countries_in(previous_question(history), site_id)
-
     urls = list(dict.fromkeys(texts[t].url for t in sorted(chosen)))
-    if len(urls) > (2 if len(asked) == 2 else 1):
-        return Verdict(False, "several_pages")
 
     covered: set[str] = set()
     for t, indexes in chosen.items():
@@ -1182,6 +1337,10 @@ def compose(out: dict | None, texts: list[Text], pages: list[list[Unit]], questi
         return Verdict(False, "country")                          # "Europe" goes with a European country, not with Canada
     if (asked and not others <= asked) or (not asked and len(others) > 1):
         return Verdict(False, "country")
+    heads = [pages[t][k].heading for t in chosen for k in chosen[t]]
+    titles = [texts[t].title for t in chosen]
+    if topic_mismatch(question, history, "\n".join([*lines[1:], *heads]), lines[1:], titles):
+        return Verdict(False, "wrong_topic")
     answer = "\n".join(lines)
     if len(answer) > MAX_ANSWER_CHARS:
         return Verdict(False, "too_long")

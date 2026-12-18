@@ -103,7 +103,7 @@ def test_P1_review_a_pronoun_sentence_with_the_amounts_just_before_it_goes_with_
 
 def test_P1_review_unrelated_amounts_of_different_kinds_are_not_pulled_together():
     content = "Fees\n\nThe visa fee is £558 for every student.\n\nLiving\n\nYou must show £1,529 per month in London now.\n"
-    v = neutral("1.2", content=content, question=UK_Q)
+    v = neutral("1.2", content=content, question="What is the visa fee?")
     assert v.ok and "£1,529" not in v.answer
 
 
