@@ -116,20 +116,30 @@ class Source:
     lines: list[str]
 
 
-def _is_old_amount(line: str) -> bool:
-    return bool(_AMOUNT.search(line)) and (names_an_old_year(line) or has_expired(line) or is_stale_from(line))
+def _is_old_amount(line: str, below: str) -> bool:
+    """An amount that is out of date by its own line, or by a line right under it that only dates it ("This applied in 2023.")."""
+    if not _AMOUNT.search(line):
+        return False
+    return (names_an_old_year(line) or has_expired(line) or is_stale_from(line)
+            or (not _AMOUNT.search(below) and names_an_old_year(below)))
+
+
+def _kb_lines(content: str) -> list[str]:
+    # An old amount becomes "" (not removed), so a two-line window never joins lines that were not next to each other.
+    lines = _segments(content)
+    return ["" if _is_old_amount(line, below) else line for line, below in zip(lines, [*lines[1:], ""])]
 
 
 def build_support(chunks: list[dict], catalog: Catalog, profile: dict, shown_texts: list[str]) -> list[Source]:
     """Everything an answer may legitimately rest on."""
-    # An old amount becomes "" (not removed), so a two-line window never joins lines that were not next to each other.
-    docs = [Source("kb", ["" if _is_old_amount(line) else line for line in _segments(c.get("content", ""))]) for c in chunks]
-    if not catalog.is_placeholder:   # sample figures are never proof
+    docs = [Source("kb", _kb_lines(c.get("content", ""))) for c in chunks]
+    if not catalog.is_placeholder:   # sample figures are never proof, and neither are the cards that show them
         docs += [Source("catalog", lines) for lines in catalog_sources(catalog)]
     rows = profile_rows(profile, catalog.labels(), catalog.currency)
     if rows:
         docs.append(Source(PERSONAL, [f"{r['label']}: {r['value']}" for r in rows]))
-    docs += [Source(PERSONAL, [t]) for t in shown_texts if t]
+    if not catalog.is_placeholder:
+        docs += [Source(PERSONAL, [t]) for t in shown_texts if t]
     return docs
 
 
@@ -188,9 +198,26 @@ def check_answer(answer: str, docs: list[Source], catalog: Catalog, brand_name: 
     return Checked(" ".join(kept), dropped=len(reasons), kept=len(kept), reasons=reasons)
 
 
+# An amount written in words has no digits to look up, so next to a money word it is simply not repeated.
+_NUMBER_WORDS = frozenset("ek dui tin char paanch panch saat aath nau das एक दुई तीन चार पाँच पांच सात आठ नौ दस".split())
+_SIX = frozenset(("chha", "cha", "छ"))   # also the everyday word for "is": a number only right before a unit or money word
+_UNIT_WORD = re.compile(r"(saya|sae|hajar|hazar|lakh|karod|crore|hundred|thousand|million|सय|हजार|लाख|करोड).*")
+_MONEY_WORD = re.compile(r"(pound|dollar|euro|rupee|rupaiya|rupiya|fee|cost|tuition|kharcha)(s)?(ko|ma|le|haru)?|"
+                         r"(रुपैयाँ|रुपियाँ|पाउन्ड|पाउण्ड|डलर|युरो|शुल्क|खर्च).*|.*[£$€].*")
+
+
+def _money_in_words(sentence: str) -> bool:
+    words = [w for w in re.split(r"[\s.,!?;:()\"'/।॥-]+", sentence.lower()) if w]
+    if not any(_MONEY_WORD.fullmatch(w) for w in words):
+        return False
+    return any(w in _NUMBER_WORDS or _UNIT_WORD.fullmatch(w)
+               or (w in _SIX and (_UNIT_WORD.fullmatch(after) or _MONEY_WORD.fullmatch(after)))
+               for w, after in zip(words, [*words[1:], ""]))
+
+
 def check_non_english(answer: str, docs: list[Source], catalog: Catalog) -> Checked:
     """For a Nepali / mixed reply: a sentence with a number is kept only if ALL its numbers sit in one two-line window of the
-    knowledge base (or a verified catalog); a guarantee or a success rate is never repeated; everything else passes."""
+    knowledge base (or a verified catalog); an amount in words, a guarantee or a success rate is never repeated; everything else passes."""
     windows = [_numbers(" ".join(d.lines[i:i + 2]).translate(_DIGITS))
                for d in docs if d.origin != PERSONAL for i in range(len(d.lines))]
     lines: list[str] = []
@@ -207,7 +234,7 @@ def check_non_english(answer: str, docs: list[Source], catalog: Catalog) -> Chec
                 plain = sentence.translate(_DIGITS)
                 claim = next((k for k in ("guarantee", "rate") if _NEVER_REPEAT[k].search(plain)), None)
                 numbers = _numbers(plain)
-                if claim or (numbers and not any(numbers <= w for w in windows)):
+                if claim or _money_in_words(plain) or (numbers and not any(numbers <= w for w in windows)):
                     reasons.append(claim or "number")
                     continue
                 good.append(sentence)

@@ -419,3 +419,43 @@ def test_general_mode_has_no_sample_or_question_figures(sentence):
 async def test_the_agent_does_not_echo_the_students_guess_as_fact(question, reply):
     agent = make_agent([[_chunk(reply)]] * 2, chunks=[FAQ])
     assert "".join(tokens(await run(agent, question))) == KB_MISS
+
+
+@pytest.mark.parametrize("country", SOLD)
+def test_a_card_from_a_sample_catalog_is_not_proof(country):
+    label, a, b = SOLD[country][:3]
+    card = f"{label} tuition {a} to {b} per year (indicative)"
+    answer = f"Tuition in {label} is {a} to {b} per year."
+    assert check(answer, seven("sample"), shown=[card]).empty
+    assert check(answer, seven("verified"), shown=[card]).text == answer
+
+
+@pytest.mark.parametrize("sentence", [
+    "UK ko visa fee paanch hajar pound ho.", "शुल्क पाँच हजार पाउन्ड हो।", "Tuition chha lakh rupaiya lagcha.",
+    "फी दुई लाख रुपैयाँ पर्छ।", "The fee is five thousand pounds ho.",
+])
+def test_an_amount_in_words_is_dropped(sentence):
+    assert nepali(sentence).empty
+
+
+@pytest.mark.parametrize("sentence", [
+    "Ek patak counselor sanga kura garnus.", "UK ko visa fee ko barema counselor le bhanna sakcha, kati chha thaha chha.",
+    "शुल्क कति छ भन्ने काउन्सिलरले बताउँछन्।",
+])
+def test_words_that_are_not_an_amount_stay(sentence):
+    assert nepali(sentence).text == sentence
+
+
+@pytest.mark.parametrize("country", SOLD)
+def test_an_old_year_on_the_next_line_retires_the_amount(country, monkeypatch):
+    monkeypatch.setattr(education_whatsapp, "today", lambda: date(2026, 12, 20))
+    label = SOLD[country][0]
+    page = {"content": f"{label} visa fee: £490\nThis applied in 2023."}
+    assert check(f"The {label} visa fee is £490.", seven("sample"), [page]).empty
+
+
+@pytest.mark.parametrize("below", ["This applies from 1 September 2026.", "This applies until 31 August 2027."])
+def test_a_current_date_on_the_next_line_leaves_the_amount(below, monkeypatch):
+    monkeypatch.setattr(education_whatsapp, "today", lambda: date(2026, 12, 20))
+    page = {"content": f"U.K. visa fee: £490\n{below}"}
+    assert check("The U.K. visa fee is £490.", seven("sample"), [page]).kept == 1
