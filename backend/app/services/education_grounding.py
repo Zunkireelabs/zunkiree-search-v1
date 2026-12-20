@@ -1,5 +1,5 @@
 """
-Grounding check for sentences the LLM writes freely (English only).
+Grounding check for sentences the LLM writes freely.
 
 Cards, buttons and lead-ins are built by code, but when the LLM answers in plain text it can still state things nobody gave
 it: a live run turned Admizz's own "high visa approval rate" into "Canada has a high visa approval rate", and offered to
@@ -8,13 +8,17 @@ finished answer in code, with no extra LLM call:
 
   * A sentence that makes a RISKY claim (visa outcomes, scholarships, rankings, deadlines, employment / work rights, cost
     comparisons, admission chances, or any number) is kept only if something we actually hold backs it: the knowledge-base text
-    retrieved for this turn, the tenant catalog, the student's own profile, a card shown this turn, or the student's message.
+    retrieved for this turn, a VERIFIED tenant catalog, the student's own profile or a card shown this turn (never the student's message: a question is
+    not proof). A knowledge-base line with an outdated amount backs nothing.
     "Backs it" means: within two adjacent lines of ONE source, the same kind of claim, the same countries (and "we"/the
     brand if the sentence is about us), and the same numbers.
   * A QUESTION offering universities / programs / courses is dropped while the catalog has none to show.
   * Anything else (greetings, "what would you like to do next?") passes untouched.
 
 Unsupported sentences are dropped, never rewritten. If nothing is left the caller uses the honest "I don't have that detail".
+Replies to a question that is not in English get a smaller check (check_non_english): claim and country words cannot be read
+there, so numbers, guarantees and rates are what is checked.
+
 It is deliberately conservative: when in doubt it drops, because a missing sentence is cheaper than a wrong claim.
 """
 import re
@@ -22,6 +26,9 @@ from dataclasses import dataclass, field
 
 from app.services.education_catalog import Catalog
 from app.services.education_profile import profile_rows
+from app.services.education_whatsapp import (
+    _AMOUNT, _BULLET, _DIGITS, _NEVER_REPEAT, has_expired, is_stale_from, names_an_old_year,
+)
 
 # Kinds of claim that need backing. The same patterns find the claim in the answer and in the sources.
 CLAIMS: dict[str, re.Pattern] = {k: re.compile(v, re.I) for k, v in {
@@ -109,15 +116,20 @@ class Source:
     lines: list[str]
 
 
-def build_support(chunks: list[dict], catalog: Catalog, profile: dict, shown_texts: list[str], question: str) -> list[Source]:
+def _is_old_amount(line: str) -> bool:
+    return bool(_AMOUNT.search(line)) and (names_an_old_year(line) or has_expired(line) or is_stale_from(line))
+
+
+def build_support(chunks: list[dict], catalog: Catalog, profile: dict, shown_texts: list[str]) -> list[Source]:
     """Everything an answer may legitimately rest on."""
-    docs = [Source("kb", _segments(c.get("content", ""))) for c in chunks]
-    docs += [Source("catalog", lines) for lines in catalog_sources(catalog)]
+    # An old amount becomes "" (not removed), so a two-line window never joins lines that were not next to each other.
+    docs = [Source("kb", ["" if _is_old_amount(line) else line for line in _segments(c.get("content", ""))]) for c in chunks]
+    if not catalog.is_placeholder:   # sample figures are never proof
+        docs += [Source("catalog", lines) for lines in catalog_sources(catalog)]
     rows = profile_rows(profile, catalog.labels(), catalog.currency)
     if rows:
         docs.append(Source(PERSONAL, [f"{r['label']}: {r['value']}" for r in rows]))
     docs += [Source(PERSONAL, [t]) for t in shown_texts if t]
-    docs.append(Source(PERSONAL, [question]))
     return docs
 
 
@@ -174,3 +186,32 @@ def check_answer(answer: str, docs: list[Source], catalog: Catalog, brand_name: 
             continue
         kept.append(sentence)
     return Checked(" ".join(kept), dropped=len(reasons), kept=len(kept), reasons=reasons)
+
+
+def check_non_english(answer: str, docs: list[Source], catalog: Catalog) -> Checked:
+    """For a Nepali / mixed reply: a sentence with a number is kept only if ALL its numbers sit in one two-line window of the
+    knowledge base (or a verified catalog); a guarantee or a success rate is never repeated; everything else passes."""
+    windows = [_numbers(" ".join(d.lines[i:i + 2]).translate(_DIGITS))
+               for d in docs if d.origin != PERSONAL for i in range(len(d.lines))]
+    lines: list[str] = []
+    reasons: list[str] = []
+    kept = 0
+    for line in answer.splitlines():
+        if not line.strip():
+            continue
+        marker = m.group(0) if (m := _BULLET.match(line)) else ""   # "1." of a list is not a figure
+        good = []
+        # the danda ends a Nepali sentence, so one bad number does not take the whole paragraph with it
+        for part in re.split(r"(?<=[।॥])", line[len(marker):]):
+            for sentence in _split_sentences(part, catalog):
+                plain = sentence.translate(_DIGITS)
+                claim = next((k for k in ("guarantee", "rate") if _NEVER_REPEAT[k].search(plain)), None)
+                numbers = _numbers(plain)
+                if claim or (numbers and not any(numbers <= w for w in windows)):
+                    reasons.append(claim or "number")
+                    continue
+                good.append(sentence)
+        if good:
+            lines.append(marker + " ".join(good))
+            kept += len(good)
+    return Checked("\n".join(lines), dropped=len(reasons), kept=kept, reasons=reasons)

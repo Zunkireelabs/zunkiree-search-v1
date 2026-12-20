@@ -188,7 +188,7 @@ async def test_non_english_is_unchanged(on):
 # ---- hedge / policy ----
 
 def _docs(chunks=()):
-    return build_support(list(chunks), make_catalog(), new_profile(), [], "q")
+    return build_support(list(chunks), make_catalog(), new_profile(), [])
 
 
 def test_sentences_without_a_hedge_are_dropped():

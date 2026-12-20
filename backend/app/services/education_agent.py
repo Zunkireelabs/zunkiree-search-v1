@@ -32,7 +32,7 @@ from app.services.education_compositions import chip_intent, compose, counselor_
 from app.services.education_actions import validate_block_action
 from app.services.education_label_echo import match_shown_label
 from app.services.education_general import general_allowed, general_enabled, general_reply, link_country_mismatch, link_matches_topic, strip_dangling_connector
-from app.services.education_grounding import build_support, check_answer
+from app.services.education_grounding import build_support, check_answer, check_non_english
 from app.services.education_followup import RESULT_INTENTS, record_ui_state, resolve_country_switch, resolve_refinement
 from app.services.education_kb_blocks import PENDING_LABELS, SHAPE_TO_BLOCK, classify_shape, kb_block, looks_like_question
 from app.services.education_handoff import RICH_CHANNEL, TEXT_CHANNEL, asks_for_person, blocks_as_text, needs_human_reason
@@ -454,7 +454,7 @@ class EducationAgentService:
         full_answer = templated or ""
         if templated:
             yield {"type": "token", "data": templated}
-        grounding_on = settings.education_grounding_check and detect_language(question) == "en"
+        grounding_on = settings.education_grounding_check   # English: full check; other languages: numbers / guarantees
         hold_stream = detect_language(question) != "en"   # a Nepali reply is read by the politeness guard before the student sees it
         loop_templated: str | None = None
         card_in_loop = False   # only the FIRST result card an LLM-called tool shows in a turn is composed and remembered
@@ -510,12 +510,11 @@ class EducationAgentService:
             final_text = current_text
             if grounding_on and current_text.strip():
                 grounding_started = time.perf_counter()
-                checked = check_answer(
-                    current_text,
-                    build_support(chunks, catalog, profile, [b.fallback_text for b in shown], question),
-                    catalog, brand_name)
+                docs = build_support(chunks, catalog, profile, [b.fallback_text for b in shown])
+                checked = (check_non_english(current_text, docs, catalog) if hold_stream
+                           else check_answer(current_text, docs, catalog, brand_name))
                 record_step("grounding", (time.perf_counter() - grounding_started) * 1000)
-                final_text = checked.text
+                final_text = formalize(checked.text) if hold_stream else checked.text
                 if checked.dropped:
                     logger.info("[EDU] grounding dropped=%d kept=%d kinds=%s", checked.dropped, checked.kept, sorted(set(checked.reasons)))
                     if not checked.empty:
@@ -633,7 +632,7 @@ class EducationAgentService:
             result = await general_reply(
                 client, self.model, question=question, chunks=chunks, catalog=catalog, brand_name=brand_name,
                 topic=general_topic, site_id=site_id,
-                docs=build_support(chunks, catalog, profile, [b.fallback_text for b in shown], question))
+                docs=build_support(chunks, catalog, profile, [b.fallback_text for b in shown]))
             general_basis = result.basis
             kb_miss = grounding_empty = False     # answered (generally, or with a clear sentence): no hand-off for this
             if result.chips is not None and not any(b.type == "quick_chips" for b in shown):
